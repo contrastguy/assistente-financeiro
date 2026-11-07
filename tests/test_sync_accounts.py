@@ -70,3 +70,48 @@ def test_sync_accounts_rolls_back_to_savepoint(conn, fake_client):
     assert conn.execute("select count(*) from accounts").fetchone()[0] == 2
     conn.execute("ROLLBACK TO s")
     assert conn.execute("select count(*) from accounts").fetchone()[0] == 0
+
+
+def _card(pid, name, number="xxxx8670"):
+    return {"id": pid, "type": "CREDIT", "subtype": "CREDIT_CARD", "number": number,
+            "name": name, "balance": 1.0}
+
+
+def test_key_collision_distinct_names(conn, fake_client):
+    fake_client.accounts = [_card("p1", "Gold"), _card("p2", "Black")]
+    ids = _sync(conn, fake_client)
+    assert len(set(ids)) == 2
+    assert _sync(conn, fake_client) == ids
+    assert conn.execute("select count(*) from accounts").fetchone()[0] == 2
+
+
+def test_key_collision_same_name(conn, fake_client):
+    fake_client.accounts = [_card("p1", "Gold"), _card("p2", "Gold")]
+    ids = _sync(conn, fake_client)
+    assert len(set(ids)) == 2
+    keys = {r[0] for r in conn.execute("select account_key from accounts")}
+    assert any(k.endswith(":p1") for k in keys) and any(k.endswith(":p2") for k in keys)
+
+
+def test_pluggy_id_held_by_other_row(conn, fake_client):
+    fake_client.accounts = [_card("p1", "Gold"), _card("p2", "Black")]
+    _sync(conn, fake_client)
+    fake_client.accounts = [_card("p2", "Gold")]  # p2 now belongs to the Gold key
+    ids = _sync(conn, fake_client)
+    row = conn.execute("select pluggy_account_id from accounts where id=?", (ids[0],)).fetchone()
+    assert row[0] == "p2"
+    other = conn.execute("select pluggy_account_id from accounts where id<>?", (ids[0],)).fetchone()
+    assert other[0] is None or other[0] != "p2"
+
+
+def test_null_number_stable_key(conn, fake_client):
+    fake_client.accounts = [_card("p1", "Gold", None)]
+    ids = _sync(conn, fake_client)
+    key = conn.execute("select account_key from accounts").fetchone()[0]
+    assert "None" not in key
+    assert _sync(conn, fake_client) == ids
+
+
+def test_null_number_two_accounts_not_merged(conn, fake_client):
+    fake_client.accounts = [_card("p1", "Gold", None), _card("p2", "Gold", None)]
+    assert len(set(_sync(conn, fake_client))) == 2

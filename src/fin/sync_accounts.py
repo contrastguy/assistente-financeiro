@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 
 from fin.health import Health
-from fin.normalize import local_date, number_tail, to_cents
+from fin.normalize import fold, local_date, number_tail, to_cents
 
 
 def upsert_item(conn: sqlite3.Connection, item: dict, health: Health, now: str) -> None:
@@ -25,12 +25,25 @@ def upsert_item(conn: sqlite3.Connection, item: dict, health: Health, now: str) 
     )
 
 
+def _account_keys(connector_id: int, accounts: list[dict]) -> list[str]:
+    """Chaves estáveis; colisões desempatam por nome e depois pelo id Pluggy."""
+    keys = [f"{connector_id}:{a['subtype']}:{number_tail(a.get('number'))}" for a in accounts]
+    for suffix in (lambda a: fold(a.get("name")), lambda a: a["id"]):
+        counts = {k: keys.count(k) for k in keys}
+        keys = [k + ":" + suffix(a) if counts[k] > 1 else k for k, a in zip(keys, accounts)]
+    return keys
+
+
 def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> list[int]:
     connector_id = item["connector"]["id"]
     ids: list[int] = []
-    for acc in client.list_accounts(item["id"]):
+    accounts = client.list_accounts(item["id"])
+    for acc, key in zip(accounts, _account_keys(connector_id, accounts)):
         tail = number_tail(acc.get("number"))
-        key = f"{connector_id}:{acc['subtype']}:{tail}"
+        conn.execute(
+            "UPDATE accounts SET pluggy_account_id = NULL WHERE pluggy_account_id = ? AND account_key <> ?",
+            (acc["id"], key),
+        )
         credit = acc.get("creditData") or {}
         row = conn.execute(
             """INSERT INTO accounts(account_key, pluggy_account_id, item_id, type, subtype, name,

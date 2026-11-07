@@ -39,5 +39,5 @@ def evaluate_health(item: dict, today: date) -> Health:
             msg += f" {RENEW_HINT}"
         return Health("ERRO", msg)
     if days is not None and days <= WARN_DAYS:
-        return Health("AVISO", f"{name}: consentimento vence em {days} dias. {RENEW_HINT}")
+        return Health("AVISO", f"{name}: consentimento vence em {days} {'dia' if days == 1 else 'dias'}. {RENEW_HINT}")
     return Health("OK", f"{name}: conexão OK.")

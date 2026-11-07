@@ -50,3 +50,26 @@ def test_health_consent_past():
 
 def test_health_consent_unknown_is_ok():
     assert evaluate_health(_item(None), TODAY).level == "OK"
+
+
+def test_health_outdated_and_waiting():
+    assert evaluate_health(_item(200, status="OUTDATED"), TODAY).level == "ERRO"
+    assert evaluate_health(_item(200, status="WAITING_USER_INPUT"), TODAY).level == "ERRO"
+
+
+def test_health_boundaries():
+    assert evaluate_health(_item(31), TODAY).level == "OK"
+    h = evaluate_health(_item(0), TODAY)
+    assert h.level == "AVISO" and "0 dias" in h.message
+    assert "1 dia." in evaluate_health(_item(1), TODAY).message
+
+
+def test_health_multi_rule_message():
+    h = evaluate_health(_item(-1, status="LOGIN_ERROR", error={"code": "SITE_NOT_AVAILABLE"}), TODAY)
+    assert h.level == "ERRO"
+    assert "SITE_NOT_AVAILABLE" in h.message and "LOGIN_ERROR" in h.message and "vencido" in h.message
+
+
+def test_health_expired_by_date_only_has_hint():
+    h = evaluate_health(_item(-5, error=None), TODAY)
+    assert h.level == "ERRO" and "docs/dia-1.md#renovacao" in h.message
