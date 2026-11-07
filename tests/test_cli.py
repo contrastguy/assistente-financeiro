@@ -293,7 +293,10 @@ def test_cli_status_renewal_warning(cli_runner, db_path, use_fake, monkeypatch):
         {**use_fake.accounts[0], "id": "acc-n1"},
         {**use_fake.accounts[1], "id": "acc-n2", "number": "xxxx9999"},
     ]
-    use_fake.transactions = [{**t, "id": t["id"] + "-n"} for t in use_fake.transactions]
+    old_ids = [a["id"] for a in load_fixture("accounts.json")["results"]]
+    use_fake.transactions = {
+        new: [{**t, "id": t["id"] + "-n"} for t in use_fake.transactions[old]]
+        for old, new in zip(old_ids, ("acc-n1", "acc-n2"))}
     cli_runner.invoke(app, ["sync"])
     res = cli_runner.invoke(app, ["status"])
     assert res.exit_code == 0, res.output

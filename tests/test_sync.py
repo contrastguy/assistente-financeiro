@@ -48,8 +48,10 @@ class TwoItemClient(FakeClient):
         return self.accounts_by_item[item_id]
 
     def list_transactions(self, account_id, date_from, date_to):
+        data = self.tx_by_account.get(account_id)
+        if data is None:  # contas do item A: dados por conta do FakeClient
+            return super().list_transactions(account_id, date_from, date_to)
         self.transaction_calls.append((account_id, date_from, date_to))
-        data = self.tx_by_account.get(account_id, self.transactions)
         if isinstance(data, Exception):
             raise data
         return data
@@ -218,14 +220,15 @@ def test_commits_when_caller_already_in_transaction(conn, fake_client, tmp_path)
 
 
 def test_skipped_counts_in_item_message(conn, fake_client):
-    fake_client.transactions = fake_client.transactions + [
+    card = fake_client.accounts[1]["id"]
+    fake_client.transactions[card] = fake_client.transactions[card] + [
         {"id": "bad-1", "type": "DEBIT", "date": "2026-11-01T12:00:00.000Z"},
+        {"id": "bad-2", "amount": 1, "type": "X", "date": "2026-11-01T12:00:00.000Z"},
     ]
     fake_client.investments = fake_client.investments + [{"id": "bad-inv", "name": "x"}]
     fake_client.investment_detail["bad-inv"] = {"id": "bad-inv", "name": "x"}
     [res] = run_sync(conn, fake_client, [A], TODAY, NOW)
     assert res.ok is True
-    # 2 contas, a lista do FakeClient vale para ambas -> a ruim aparece 2x
     assert "(2 transações ignoradas, 1 investimento ignorado)" in res.message
     run = conn.execute("select message from sync_runs").fetchone()[0]
     assert "2 transações ignoradas" in run

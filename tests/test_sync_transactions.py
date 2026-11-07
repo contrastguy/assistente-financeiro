@@ -66,7 +66,7 @@ def test_upsert_idempotent(conn, fake_client):
     rows1 = conn.execute("select * from transactions order by id").fetchall()
     n2 = _sync(conn, fake_client, acc)
     rows2 = conn.execute("select * from transactions order by id").fetchall()
-    assert n1 == n2 == len(fake_client.transactions) > 0
+    assert n1 == n2 == len(fake_client.transactions[acc[1]]) > 0
     assert [tuple(r) for r in rows1] == [tuple(r) for r in rows2]
 
 

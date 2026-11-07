@@ -16,19 +16,34 @@ def _results(data):
     return data["results"] if isinstance(data, dict) and "results" in data else data
 
 
+INV_CDB = "iiiiiiii-0000-4000-8000-000000000001"
+
+
+def _by_account(txs: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for t in txs:
+        out.setdefault(t["accountId"], []).append(t)
+    return out
+
+
 class FakeClient:
     """Stub em memória com os nomes de método do PluggyClient.
 
     Testes sobrescrevem os dados atribuindo aos atributos (item, accounts, bills, ...).
+    `transactions` e `investment_transactions` são dicts por id (conta Pluggy / investimento),
+    como a API real; id ausente -> []. Atribuir uma lista serve a mesma lista para qualquer id.
     """
 
     def __init__(self):
         self.item = load_fixture("item.json")
         self.accounts = _results(load_fixture("accounts.json"))
         self.bills = _results(load_fixture("bills.json"))
-        self.transactions = _results(load_fixture("transactions.json"))
+        # cada transação da fixture vai para a conta do seu accountId
+        self.transactions = _by_account(_results(load_fixture("transactions.json")))
         self.investments = _results(load_fixture("investments.json"))
-        self.investment_transactions = _results(load_fixture("investment_transactions.json"))
+        # as movimentações da fixture (compra de 5 cotas a 960) são do CDB
+        self.investment_transactions = {
+            INV_CDB: _results(load_fixture("investment_transactions.json"))}
         # dict id -> detalhe; atribuir um detalhe único (com "id") também funciona
         self.investment_detail = {
             d["id"]: d
@@ -49,6 +64,8 @@ class FakeClient:
         self.transaction_calls.append((account_id, date_from, date_to))
         if self.transactions_sequence:
             return self.transactions_sequence.pop(0)
+        if isinstance(self.transactions, dict):
+            return self.transactions.get(account_id, [])
         return self.transactions
 
     def list_bills(self, account_id):

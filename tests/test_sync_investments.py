@@ -137,8 +137,7 @@ def test_tx_none_tolerated(conn, fake_client):
 
 
 def test_tx_renewal_new_ids_no_duplicates(conn, fake_client):
-    txs = fake_client.investment_transactions
-    fake_client.investment_transactions = {ID1: txs}
+    txs = fake_client.investment_transactions[ID1]
     _sync(conn, fake_client)
     fake_client.investment_transactions = {ID1: [{**t, "id": t["id"] + "-n"} for t in txs]}
     _sync(conn, fake_client)
@@ -147,7 +146,7 @@ def test_tx_renewal_new_ids_no_duplicates(conn, fake_client):
 
 
 def test_identical_movements_both_kept(conn, fake_client):
-    t = fake_client.investment_transactions[0]
+    t = fake_client.investment_transactions[ID1][0]
     twin = {**t, "id": t["id"] + "-b"}
     fake_client.investment_transactions = {ID1: [t, twin]}
     _sync(conn, fake_client)
@@ -163,8 +162,6 @@ def test_vanished_investment_kept(conn, fake_client):
 
 
 def test_investment_transactions_idempotent(conn, fake_client):
-    txs = fake_client.investment_transactions
-    fake_client.investment_transactions = {ID1: txs}
     _sync(conn, fake_client)
     _sync(conn, fake_client)
     rows = conn.execute(
@@ -178,7 +175,7 @@ def test_investment_transactions_idempotent(conn, fake_client):
 
 
 def test_malformed_investment_tx_skipped(conn, fake_client, caplog):
-    good = fake_client.investment_transactions
+    good = fake_client.investment_transactions[ID1]
     fake_client.investment_transactions = {ID1: [{"id": "t-bad", "amount": 1}] + good}
     with caplog.at_level(logging.WARNING):
         _sync(conn, fake_client)
@@ -214,7 +211,7 @@ def test_skip_counts_exposed_in_stats(conn, fake_client):
     fake_client.investment_detail["bad"] = {"id": "bad", "name": "Sem balance", "type": "X"}
     fake_client.investment_detail[ID2] = PluggyError("x")  # novo sem detalhe (R22)
     fake_client.investment_transactions = {
-        ID1: [{"id": "t-bad", "amount": 1}] + fake_client.investment_transactions}
+        ID1: [{"id": "t-bad", "amount": 1}] + fake_client.investment_transactions[ID1]}
     stats = {}
     assert sync_investments(conn, fake_client, fake_client.item, TODAY, NOW, stats=stats) == 1
     assert stats == {"investimentos_ignorados": 2, "movimentacoes_ignoradas": 1}

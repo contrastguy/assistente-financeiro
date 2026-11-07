@@ -65,3 +65,9 @@ def test_view_rules_ignore_case_and_accents(tmp_path):
     conn.execute("delete from category_rules")
     conn.execute("insert into category_rules(pattern, category, created_at) values ('ACAI','Doce','x')")
     assert [_category(conn, t) for t in (b, c)] == ["Doce"] * 2
+
+
+def test_connect_uses_wal_and_busy_timeout(tmp_path):
+    conn = connect(tmp_path / "fin.db")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
