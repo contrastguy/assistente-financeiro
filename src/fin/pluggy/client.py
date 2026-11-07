@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 from collections.abc import Callable
 from datetime import date
 from typing import Any
@@ -20,7 +20,9 @@ _CODE_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
 class PluggyError(Exception):
     """Erro da API Pluggy. A mensagem traz só status, code e path."""
 
-    def __init__(self, path: str, status: int | None = None, code: str | None = None):
+    def __init__(
+        self, path: str, status: int | None = None, code: str | None = None, detail: str | None = None
+    ):
         self.path = path
         self.status = status
         self.code = code
@@ -28,6 +30,8 @@ class PluggyError(Exception):
         if code:
             parts.append(f"code={code}")
         parts.append(f"path={path}")
+        if detail:
+            parts.append(detail)
         super().__init__("Erro Pluggy: " + ", ".join(parts))
 
 
@@ -63,11 +67,16 @@ class PluggyClient:
         """Uma requisição com retry em 429/5xx/erro de transporte."""
         for attempt in range(MAX_ATTEMPTS):
             last = attempt == MAX_ATTEMPTS - 1
+            transport_failed = False
+            resp = None
             try:
                 resp = self._http.request(method, BASE_URL + path, **kwargs)
             except httpx.HTTPError:
+                transport_failed = True
+            # raise fora do except: nada do httpx (request.content com o secret) fica em __context__
+            if transport_failed:
                 if last:
-                    raise PluggyError(path) from None
+                    raise PluggyError(path)
             else:
                 if resp.status_code != 429 and resp.status_code < 500:
                     return resp
@@ -140,9 +149,9 @@ class PluggyClient:
             nxt = data.get("next")
             if not nxt:
                 return results
-            after = parse_qs(nxt.lstrip("?")).get("after", [None])[0]
+            after = parse_qs(urlparse(str(nxt)).query).get("after", [None])[0]
             if not after or after in seen:
-                raise PluggyError(path)
+                raise PluggyError(path, detail="cursor inválido")
             seen.add(after)
             params = {**base, "after": after}
 

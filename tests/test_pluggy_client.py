@@ -108,7 +108,7 @@ def test_other_lists_paginated_and_fixtures(mock, client):
     mock.get("/investments").respond(200, json=fixture("investments.json"))
     mock.get("/investments/inv1/transactions").respond(200, json=fixture("investment_transactions.json"))
     assert client.list_bills("acc")[0]["totalAmount"] == 1209.5
-    assert [i["isin"] for i in client.list_investments("i1")] == ["BRXXXXCDB001", None]
+    assert all("isin" not in i and "dueDate" not in i for i in client.list_investments("i1"))
     assert len(client.list_investment_transactions("inv1")) == 2
 
 
@@ -167,7 +167,7 @@ def test_transport_error_wrapped_without_body(mock, client, caplog):
         client.get_item("i1")
     assert e.value.status is None
     assert SECRET not in str(e.value) and SECRET not in repr(e.value)
-    assert e.value.__cause__ is None and e.value.__suppress_context__
+    assert e.value.__cause__ is None and e.value.__context__ is None
     assert SECRET not in caplog.text
 
 
@@ -191,3 +191,62 @@ def test_code_echoing_secret_is_dropped(mock, client):
     with pytest.raises(PluggyError) as e:
         client.get_item("i1")
     assert e.value.code is None and SECRET not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "method,args,path",
+    [
+        ("list_accounts", ("i1",), "/accounts"),
+        ("list_bills", ("acc",), "/bills"),
+        ("list_investments", ("i1",), "/investments"),
+        ("list_investment_transactions", ("inv1",), "/investments/inv1/transactions"),
+    ],
+)
+def test_paginate_merges_pages(mock, client, method, args, path):
+    auth_route(mock)
+    route = mock.get(path).mock(
+        side_effect=[
+            httpx.Response(200, json={"page": 1, "total": 3, "totalPages": 2, "results": [{"id": 1}, {"id": 2}]}),
+            httpx.Response(200, json={"page": 2, "total": 3, "totalPages": 2, "results": [{"id": 3}]}),
+        ]
+    )
+    out = getattr(client, method)(*args)
+    assert [r["id"] for r in out] == [1, 2, 3]
+    assert [c.request.url.params["page"] for c in route.calls] == ["1", "2"]
+    assert all(c.request.url.params["pageSize"] == "500" for c in route.calls)
+
+
+@pytest.mark.parametrize(
+    "nxt",
+    [
+        "?accountId=acc&after=c1",
+        "/v2/transactions?accountId=acc&after=c1",
+        "https://api.pluggy.ai/v2/transactions?accountId=acc&after=c1",
+    ],
+)
+def test_next_cursor_formats(mock, client, nxt):
+    auth_route(mock)
+    route = mock.get("/v2/transactions").mock(
+        side_effect=[
+            httpx.Response(200, json={"results": [{"id": "a"}], "next": nxt}),
+            httpx.Response(200, json={"results": [{"id": "b"}], "next": None}),
+        ]
+    )
+    out = client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 2))
+    assert [t["id"] for t in out] == ["a", "b"]
+    assert route.calls[1].request.url.params["after"] == "c1"
+
+
+def test_next_without_after_is_cursor_error(mock, client):
+    auth_route(mock)
+    mock.get("/v2/transactions").respond(200, json={"results": [], "next": "?accountId=acc"})
+    with pytest.raises(PluggyError, match="cursor inválido"):
+        client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 2))
+
+
+def test_repeated_cursor_is_cursor_error(mock, client):
+    auth_route(mock)
+    route = mock.get("/v2/transactions").respond(200, json={"results": [{"id": "a"}], "next": "?after=c1"})
+    with pytest.raises(PluggyError, match="cursor inválido"):
+        client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 2))
+    assert route.call_count == 2
