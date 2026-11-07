@@ -1,0 +1,55 @@
+import sqlite3
+
+from fin.db import connect, migrate
+
+
+def test_migrate_idempotent(tmp_path):
+    conn = connect(tmp_path / "x" / "fin.db"); migrate(conn); migrate(conn)
+    assert conn.execute("select count(*) from schema_version").fetchone()[0] == 1
+
+
+def _seed(conn, description, pluggy_category=None):
+    conn.execute("insert or ignore into accounts(id, account_key, type, subtype, name, number_tail, balance_cents, updated_at)"
+                 " values (1,'k','BANK','CHECKING_ACCOUNT','c','1234',0,'2026-01-01')")
+    cur = conn.execute(
+        "insert into transactions(account_id, source, external_id, date, description, amount_cents,"
+        " pluggy_category, status, imported_at) values (1,'pluggy',?,?,?,?,?,'POSTED','2026-01-01')",
+        (description + str(pluggy_category), "2026-01-01", description, -100, pluggy_category))
+    return cur.lastrowid
+
+
+def _category(conn, tx_id):
+    return conn.execute("select category from v_transactions where id=?", (tx_id,)).fetchone()[0]
+
+
+def test_view_category_priority(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn)
+    t1 = _seed(conn, "PAGTO Uber *TRIP", "Transport")
+    t2 = _seed(conn, "Padaria", "Food")
+    t3 = _seed(conn, "Outro", None)
+    assert [_category(conn, t) for t in (t1, t2, t3)] == ["Transport", "Food", "Sem categoria"]
+    conn.execute("insert into category_rules(pattern, category, created_at) values ('uber','Viagem','x')")
+    conn.execute("insert into category_rules(pattern, category, created_at) values ('UBER','Outra','x')")
+    assert _category(conn, t1) == "Viagem"  # menor id vence, case-insensitive, regra bate pluggy
+    assert _category(conn, t2) == "Food"
+    conn.execute("insert into category_rules(pattern, category, created_at) values ('outro','Diversos','x')")
+    assert _category(conn, t3) == "Diversos"
+
+
+def test_view_excludes_duplicates(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn)
+    a = _seed(conn, "A", "x")
+    b = _seed(conn, "B", "y")
+    conn.execute("update transactions set duplicate_of=? where id=?", (a, b))
+    ids = [r[0] for r in conn.execute("select id from v_transactions")]
+    assert ids == [a]
+
+
+def test_foreign_keys_on(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn)
+    try:
+        conn.execute("insert into bills(pluggy_bill_id, account_id, due_date, total_cents) values ('b',99,'2026-01-01',1)")
+        raised = False
+    except sqlite3.IntegrityError:
+        raised = True
+    assert raised

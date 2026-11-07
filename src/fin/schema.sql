@@ -1,0 +1,125 @@
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,
+    connector_id INT NOT NULL,
+    connector_name TEXT NOT NULL,
+    active INT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    consent_expires_at TEXT,
+    last_updated_at TEXT,
+    health_level TEXT NOT NULL,
+    health_message TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY,
+    account_key TEXT NOT NULL UNIQUE,
+    pluggy_account_id TEXT UNIQUE,
+    item_id TEXT,
+    type TEXT NOT NULL,
+    subtype TEXT NOT NULL,
+    name TEXT NOT NULL,
+    number_tail TEXT NOT NULL,
+    balance_cents INT NOT NULL,
+    credit_limit_cents INT,
+    available_limit_cents INT,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY,
+    account_id INT NOT NULL REFERENCES accounts(id),
+    source TEXT NOT NULL CHECK (source IN ('pluggy', 'ofx')),
+    external_id TEXT NOT NULL,
+    item_id TEXT,
+    date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    amount_cents INT NOT NULL,
+    pluggy_category TEXT,
+    status TEXT NOT NULL,
+    installment_number INT,
+    total_installments INT,
+    duplicate_of INT REFERENCES transactions(id),
+    imported_at TEXT NOT NULL,
+    UNIQUE (source, external_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS bills (
+    pluggy_bill_id TEXT PRIMARY KEY,
+    account_id INT NOT NULL REFERENCES accounts(id),
+    due_date TEXT NOT NULL,
+    total_cents INT NOT NULL,
+    minimum_cents INT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS investments (
+    id INTEGER PRIMARY KEY,
+    inv_key TEXT NOT NULL UNIQUE,
+    pluggy_investment_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    subtype TEXT,
+    name TEXT NOT NULL,
+    code TEXT,
+    isin TEXT,
+    issuer TEXT,
+    balance_cents INT NOT NULL,
+    invested_cents INT,
+    quantity REAL,
+    rate REAL,
+    rate_type TEXT,
+    due_date TEXT,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS investment_snapshots (
+    investment_id INT NOT NULL REFERENCES investments(id),
+    date TEXT NOT NULL,
+    balance_cents INT NOT NULL,
+    PRIMARY KEY (investment_id, date)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS investment_transactions (
+    pluggy_tx_id TEXT PRIMARY KEY,
+    investment_id INT NOT NULL REFERENCES investments(id),
+    date TEXT NOT NULL,
+    type TEXT NOT NULL,
+    quantity REAL,
+    value_cents INT,
+    amount_cents INT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS category_rules (
+    id INTEGER PRIMARY KEY,
+    pattern TEXT NOT NULL,
+    category TEXT NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id INTEGER PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    ok INT NOT NULL,
+    message TEXT NOT NULL
+) STRICT;
+
+DROP VIEW IF EXISTS v_transactions;
+CREATE VIEW v_transactions AS
+SELECT
+    t.*,
+    COALESCE(
+        (SELECT r.category FROM category_rules r
+          WHERE r.pattern <> '' AND instr(lower(t.description), lower(r.pattern)) > 0
+          ORDER BY r.id LIMIT 1),
+        t.pluggy_category,
+        'Sem categoria'
+    ) AS category
+FROM transactions t
+WHERE t.duplicate_of IS NULL;

@@ -1,0 +1,18 @@
+from fin.normalize import local_date, number_tail, signed_cents, to_cents
+
+
+def test_to_cents_no_float_error():
+    assert to_cents(0.1 + 0.2) == 30 and to_cents("1234.565") == 123457 and to_cents(None) is None
+
+
+def test_local_date_crosses_month_boundary():
+    assert local_date("2026-11-01T01:30:00.000Z") == "2026-10-31"
+
+
+def test_signed_cents_uses_type_not_sign():
+    assert signed_cents(-50.0, "DEBIT") == -5000 and signed_cents(50.0, "DEBIT") == -5000
+    assert signed_cents(-50.0, "CREDIT") == 5000
+
+
+def test_number_tail():
+    assert number_tail("0001/12345-6") == "3456" and number_tail(None) == ""
