@@ -23,7 +23,6 @@ def upsert_item(conn: sqlite3.Connection, item: dict, health: Health, now: str) 
          (item.get("error") or {}).get("code"), item.get("consentExpiresAt"),
          item.get("lastUpdatedAt"), health.level, health.message, now),
     )
-    conn.commit()
 
 
 def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> list[int]:
@@ -50,7 +49,6 @@ def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> lis
              to_cents(credit.get("availableCreditLimit")), now),
         ).fetchone()
         ids.append(row[0])
-    conn.commit()
     return ids
 
 
@@ -66,5 +64,4 @@ def sync_bills(conn: sqlite3.Connection, client, account_id: int, pluggy_account
             (bill["id"], account_id, local_date(bill["dueDate"]),
              to_cents(bill.get("totalAmount")) or 0, to_cents(bill.get("minimumPaymentAmount"))),
         )
-    conn.commit()
     return len(bills)

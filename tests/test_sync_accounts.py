@@ -61,3 +61,12 @@ def test_bills_upsert(conn, fake_client):
     assert len(rows) == 1
     assert rows[0]["due_date"] == "2026-11-20" and rows[0]["total_cents"] == 120950
     assert rows[0]["minimum_cents"] == 16190
+
+
+def test_sync_accounts_rolls_back_to_savepoint(conn, fake_client):
+    upsert_item(conn, fake_client.item, OK, NOW)
+    conn.execute("SAVEPOINT s")
+    sync_accounts(conn, fake_client, fake_client.item, NOW)
+    assert conn.execute("select count(*) from accounts").fetchone()[0] == 2
+    conn.execute("ROLLBACK TO s")
+    assert conn.execute("select count(*) from accounts").fetchone()[0] == 0
