@@ -30,6 +30,8 @@ class FakeClient:
         self.investments = _results(load_fixture("investments.json"))
         self.investment_transactions = _results(load_fixture("investment_transactions.json"))
         self.investment_detail = load_fixture("investment_detail.json")
+        self.transaction_calls = []  # (account_id, date_from, date_to) por chamada
+        self.transactions_sequence = []  # se preenchida, cada chamada consome o primeiro item
 
     def get_item(self, item_id):
         return self.item
@@ -38,6 +40,9 @@ class FakeClient:
         return self.accounts
 
     def list_transactions(self, account_id, date_from, date_to):
+        self.transaction_calls.append((account_id, date_from, date_to))
+        if self.transactions_sequence:
+            return self.transactions_sequence.pop(0)
         return self.transactions
 
     def list_bills(self, account_id):
