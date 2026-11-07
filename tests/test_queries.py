@@ -163,3 +163,11 @@ def test_investments_summary_hides_vanished(conn):
 def test_excluded_contains_required():
     assert {"Credit card payment", "Same person transfer", "Transferência própria",
             "Pagamento de fatura"} <= EXCLUDED_FROM_SPENDING
+
+
+@pytest.mark.parametrize("cat", [
+    "transferencia propria", "TRANSFERÊNCIA PRÓPRIA", "pagamento de fatura",
+    "Transferência própria", "credit card payment"])
+def test_exclusion_is_fold_insensitive(conn, acc, cat):
+    add_tx(conn, acc, "qualquer", -5000, cat=cat)
+    assert totals(conn) == {}

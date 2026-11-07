@@ -7,7 +7,9 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 
-# Nomes exatos (comparacao exata, com diferenciacao de maiusculas) da categoria efetiva.
+from fin.normalize import fold
+
+# Nomes legiveis; spending compara via fold (sem maiusculas/acentos) com a categoria efetiva.
 # Pluggy (https://docs.pluggy.ai/docs/transaction-categories ; GET /categories):
 #   "Credit card payment" (pagamento de fatura), "Same person transfer" (+ " - Cash/PIX/TED"),
 #   e investimentos: "Investments", "Automatic investment", "Fixed income", "Mutual funds",
@@ -53,14 +55,17 @@ def spending(conn: sqlite3.Connection, month: str) -> list[dict]:
     """Gasto por categoria efetiva no mes 'YYYY-MM' (por `date`), todas as contas.
 
     Soma -amount_cents (estornos reduzem a categoria). Categorias em EXCLUDED_FROM_SPENDING
-    e categorias com total liquido <= 0 (so estornos) ficam fora. Ordem decrescente.
+    (comparadas via fold: sem diferenciar maiusculas/acentos/NFD, R31) e categorias com total liquido <= 0 (so estornos) ficam fora. Ordem decrescente.
+    Transacoes PENDING contam (por desenho: sao saidas reais; reconcile/limpeza tratam a troca).
     """
-    rows = _rows(conn, """
+    folded = sorted({fold(c) for c in EXCLUDED_FROM_SPENDING})
+    marks = ",".join("?" * len(folded))
+    rows = _rows(conn, f"""
         SELECT category, -SUM(amount_cents) AS total_cents
-          FROM v_transactions WHERE substr(date, 1, 7) = ?
-         GROUP BY category""", (month,))
-    out = [r for r in rows
-           if r["category"] not in EXCLUDED_FROM_SPENDING and r["total_cents"] > 0]
+          FROM v_transactions
+         WHERE substr(date, 1, 7) = ? AND fold(category) NOT IN ({marks})
+         GROUP BY category""", (month, *folded))
+    out = [r for r in rows if r["total_cents"] > 0]
     out.sort(key=lambda r: (-r["total_cents"], r["category"]))
     return out
 
