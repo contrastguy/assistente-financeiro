@@ -5,6 +5,8 @@ import sqlite3
 from importlib import resources
 from pathlib import Path
 
+from fin.normalize import fold
+
 SCHEMA_VERSION = 1
 
 
@@ -14,6 +16,7 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.create_function("fold", 1, fold, deterministic=True)
     return conn
 
 

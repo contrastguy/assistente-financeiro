@@ -16,3 +16,8 @@ def test_signed_cents_uses_type_not_sign():
 
 def test_number_tail():
     assert number_tail("0001/12345-6") == "3456" and number_tail(None) == ""
+
+
+def test_fold_strips_accents_and_case():
+    from fin.normalize import fold
+    assert fold("AÇAÍ Bár") == "acai bar" and fold(None) == ""

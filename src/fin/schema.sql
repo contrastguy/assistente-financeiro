@@ -116,7 +116,7 @@ SELECT
     t.*,
     COALESCE(
         (SELECT r.category FROM category_rules r
-          WHERE r.pattern <> '' AND instr(lower(t.description), lower(r.pattern)) > 0
+          WHERE r.pattern <> '' AND instr(fold(t.description), fold(r.pattern)) > 0
           ORDER BY r.id LIMIT 1),
         t.pluggy_category,
         'Sem categoria'

@@ -53,3 +53,15 @@ def test_foreign_keys_on(tmp_path):
     except sqlite3.IntegrityError:
         raised = True
     assert raised
+
+
+def test_view_rules_ignore_case_and_accents(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn)
+    a = _seed(conn, "PAG*ACAI DA PRAIA")
+    b = _seed(conn, "AÇAÍ BAR")
+    c = _seed(conn, "açaí Zé")
+    conn.execute("insert into category_rules(pattern, category, created_at) values ('açaí','Lanche','x')")
+    assert [_category(conn, t) for t in (a, b, c)] == ["Lanche"] * 3
+    conn.execute("delete from category_rules")
+    conn.execute("insert into category_rules(pattern, category, created_at) values ('ACAI','Doce','x')")
+    assert [_category(conn, t) for t in (b, c)] == ["Doce"] * 2
