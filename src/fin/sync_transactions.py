@@ -1,6 +1,7 @@
 """Sincronização incremental de transações."""
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
@@ -8,6 +9,8 @@ from fin.normalize import local_date, signed_cents
 
 FIRST_SYNC_DAYS = 365
 OVERLAP_DAYS = 7
+
+log = logging.getLogger(__name__)
 
 
 def _window(conn: sqlite3.Connection, account_id: int, today: date) -> tuple[date, date]:
@@ -17,8 +20,8 @@ def _window(conn: sqlite3.Connection, account_id: int, today: date) -> tuple[dat
         (account_id,),
     ).fetchone()[0]
     if last is None:
-        return today - timedelta(days=FIRST_SYNC_DAYS), today
-    return date.fromisoformat(last) - timedelta(days=OVERLAP_DAYS), today
+        return today - timedelta(days=FIRST_SYNC_DAYS), today + timedelta(days=1)
+    return date.fromisoformat(last) - timedelta(days=OVERLAP_DAYS), today + timedelta(days=1)
 
 
 def sync_transactions(
@@ -38,8 +41,21 @@ def sync_transactions(
     date_from, date_to = _window(conn, account_id, today)
     txs = client.list_transactions(pluggy_account_id, date_from, date_to)
 
+    seen: set[str] = set()
+    written = 0
     for t in txs:
-        meta = t.get("creditCardMetadata") or {}
+        tx_id = t.get("id") if isinstance(t, dict) else None
+        if tx_id is not None:
+            seen.add(tx_id)
+        try:
+            meta = t.get("creditCardMetadata") or {}
+            row = (account_id, "pluggy", t["id"], item_id, local_date(t["date"]),
+                   t.get("description") or "", signed_cents(t["amount"], t["type"]),
+                   t.get("category"), t.get("status") or "POSTED",
+                   meta.get("installmentNumber"), meta.get("totalInstallments"), now)
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            log.warning("Transação ignorada (id=%s): %s", tx_id, type(exc).__name__)
+            continue
         conn.execute(
             """INSERT INTO transactions(account_id, source, external_id, item_id, date,
                    description, amount_cents, pluggy_category, status, installment_number,
@@ -53,13 +69,10 @@ def sync_transactions(
                    installment_number=excluded.installment_number,
                    total_installments=excluded.total_installments,
                    imported_at=excluded.imported_at""",
-            (account_id, "pluggy", t["id"], item_id, local_date(t["date"]),
-             t.get("description") or "", signed_cents(t["amount"], t["type"]),
-             t.get("category"), t.get("status") or "POSTED",
-             meta.get("installmentNumber"), meta.get("totalInstallments"), now),
+            row,
         )
+        written += 1
 
-    seen = {t["id"] for t in txs}
     pending = conn.execute(
         "SELECT id, external_id FROM transactions"
         " WHERE account_id=? AND source='pluggy' AND status='PENDING' AND date BETWEEN ? AND ?",
@@ -73,4 +86,4 @@ def sync_transactions(
             f"UPDATE transactions SET duplicate_of=NULL WHERE duplicate_of IN ({marks})", gone
         )
         conn.executemany("DELETE FROM transactions WHERE id=?", [(i,) for i in gone])
-    return len(txs)
+    return written

@@ -6,6 +6,7 @@ from fin.sync_transactions import sync_transactions
 
 NOW = "2026-11-07T10:00:00"
 TODAY = date(2026, 11, 7)
+TOMORROW = date(2026, 11, 8)
 
 
 def _accounts(conn, client):
@@ -32,7 +33,7 @@ def _tx(id_, desc="x", amount=-10.0, day="2026-10-20", status="POSTED", ttype="D
 def test_first_sync_uses_365_days(conn, fake_client):
     acc = _accounts(conn, fake_client)[0]
     _sync(conn, fake_client, acc)
-    assert fake_client.transaction_calls == [(acc[1], TODAY - timedelta(days=365), TODAY)]
+    assert fake_client.transaction_calls == [(acc[1], TODAY - timedelta(days=365), TOMORROW)]
 
 
 def test_incremental_window_overlap_7_days(conn, fake_client):
@@ -43,7 +44,7 @@ def test_incremental_window_overlap_7_days(conn, fake_client):
     ]
     _sync(conn, fake_client, acc)
     _sync(conn, fake_client, acc)
-    assert fake_client.transaction_calls[1] == (acc[1], date(2026, 10, 13), TODAY)
+    assert fake_client.transaction_calls[1] == (acc[1], date(2026, 10, 13), TOMORROW)
 
 
 def test_window_ignores_ofx_and_other_accounts(conn, fake_client):
@@ -168,3 +169,34 @@ def test_stale_pending_cleanup_clears_duplicate_of(conn, fake_client):
     _sync(conn, fake_client, acc)
     assert conn.execute("select count(*) from transactions where external_id='p1'").fetchone()[0] == 0
     assert conn.execute("select duplicate_of from transactions where external_id='o1'").fetchone()[0] is None
+
+
+def test_bad_transactions_skipped_not_fatal(conn, fake_client, caplog):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions_sequence = [
+        [_tx("keep", day="2026-11-05", status="PENDING")],
+        [
+            _tx("keep", day="2026-11-05", ttype="WEIRD", amount=-99.99, desc="SEGREDO"),
+            {"id": "noamount", "type": "DEBIT", "date": "2026-11-01T12:00:00.000Z"},
+            {"description": "sem id", "amount": 1, "type": "CREDIT", "date": "2026-11-01"},
+            _tx("good", day="2026-11-02"),
+        ],
+    ]
+    _sync(conn, fake_client, acc)
+    with caplog.at_level("WARNING", logger="fin.sync_transactions"):
+        n = _sync(conn, fake_client, acc)
+    assert n == 1
+    ids = {r[0] for r in conn.execute("select external_id from transactions")}
+    assert ids == {"keep", "good"}  # PENDING com id problemático sobrevive
+    assert len(caplog.records) == 3
+    text = caplog.text
+    assert "keep" in text and "noamount" in text
+    assert "99.99" not in text and "SEGREDO" not in text
+
+
+def test_empty_response_preserves_posted(conn, fake_client):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions_sequence = [[_tx("a", day="2026-10-20")], []]
+    _sync(conn, fake_client, acc)
+    assert _sync(conn, fake_client, acc) == 0
+    assert conn.execute("select count(*) from transactions").fetchone()[0] == 1
