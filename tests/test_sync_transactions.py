@@ -105,11 +105,13 @@ def test_cleanup_scope(conn, fake_client):
         _tx("anchor", day="2026-10-20"),
     ]
     _sync(conn, fake_client, a1)
-    # 2ª rodada: janela começa em 13/10; "old" (fora da janela) e "other" (outra conta) sobrevivem
+    # 2ª rodada: a janela recua até o pendente mais antigo (R37), então "old" é limpo;
+    # "other" (outra conta) sobrevive
     fake_client.transactions = [_tx("anchor", day="2026-10-20")]
     _sync(conn, fake_client, a1)
+    assert fake_client.transaction_calls[-1][1] == date(2026, 1, 1)
     ids = {r[0] for r in conn.execute("select external_id from transactions")}
-    assert ids == {"old", "anchor", "other"}
+    assert ids == {"anchor", "other"}
 
 
 def test_amount_sign_from_type(conn, fake_client):
@@ -200,3 +202,66 @@ def test_empty_response_preserves_posted(conn, fake_client):
     _sync(conn, fake_client, acc)
     assert _sync(conn, fake_client, acc) == 0
     assert conn.execute("select count(*) from transactions").fetchone()[0] == 1
+
+
+def test_stale_pending_older_than_overlap_is_cleaned(conn, fake_client):
+    # R37: pendente de 01/10 com último postado em 21/10 (janela padrão começaria em 14/10)
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions_sequence = [
+        [_tx("hold", amount=-100.0, day="2026-10-01", status="PENDING"),
+         _tx("k", day="2026-10-21")],
+        [_tx("hold-posted", amount=-100.0, day="2026-10-02"), _tx("k", day="2026-10-21")],
+    ]
+    _sync(conn, fake_client, acc)
+    _sync(conn, fake_client, acc)
+    assert fake_client.transaction_calls[1] == (acc[1], date(2026, 10, 1), TOMORROW)
+    ids = {r[0] for r in conn.execute("select external_id from transactions")}
+    assert ids == {"hold-posted", "k"}
+    assert conn.execute(
+        "select count(*) from transactions where amount_cents=-10000").fetchone()[0] == 1
+
+
+def test_window_without_pending_unchanged(conn, fake_client):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions = [_tx("k", day="2026-10-21")]
+    _sync(conn, fake_client, acc)
+    _sync(conn, fake_client, acc)
+    assert fake_client.transaction_calls[1][1] == date(2026, 10, 14)
+
+
+def test_invalid_tx_ids_skipped(conn, fake_client, caplog):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions = [
+        _tx(None), _tx({"x": "SEGREDO"}), _tx(True), _tx(""), _tx(1.5),
+        _tx(42, day="2026-10-21"), _tx("ok"),
+    ]
+    with caplog.at_level("WARNING", logger="fin.sync_transactions"):
+        n = _sync(conn, fake_client, acc)
+    assert n == 2
+    assert {r[0] for r in conn.execute("select external_id from transactions")} == {"42", "ok"}
+    assert len(caplog.records) == 5 and "SEGREDO" not in caplog.text
+    assert _sync(conn, fake_client, acc) == 2  # id inteiro idempotente
+    assert conn.execute("select count(*) from transactions").fetchone()[0] == 2
+
+
+def test_integrity_error_skipped(conn, fake_client, caplog):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions = [
+        _tx("bad", desc="SEGREDO", creditCardMetadata={"installmentNumber": "abc"}),
+        _tx("good"),
+    ]
+    with caplog.at_level("WARNING", logger="fin.sync_transactions"):
+        n = _sync(conn, fake_client, acc)
+    assert n == 1
+    assert {r[0] for r in conn.execute("select external_id from transactions")} == {"good"}
+    assert "bad" in caplog.text and "IntegrityError" in caplog.text
+    assert "SEGREDO" not in caplog.text and "abc" not in caplog.text
+
+
+def test_midnight_utc_date_kept(conn, fake_client):
+    acc = _accounts(conn, fake_client)[0]
+    t = _tx("m")
+    t["date"] = "2026-10-15T00:00:00.000Z"  # formato da Pluggy: data de calendário
+    fake_client.transactions = [t]
+    _sync(conn, fake_client, acc)
+    assert conn.execute("select date from transactions").fetchone()[0] == "2026-10-15"

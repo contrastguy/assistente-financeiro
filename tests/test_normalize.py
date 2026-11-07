@@ -1,3 +1,5 @@
+import pytest
+
 from fin.normalize import local_date, number_tail, signed_cents, to_cents
 
 
@@ -7,6 +9,20 @@ def test_to_cents_no_float_error():
 
 def test_local_date_crosses_month_boundary():
     assert local_date("2026-11-01T01:30:00.000Z") == "2026-10-31"
+
+
+@pytest.mark.parametrize("iso", [
+    "2026-10-15T00:00:00.000Z", "2026-10-15T00:00:00Z", "2026-10-15T00:00:00+00:00",
+    "2026-10-15T00:00:00.000+00:00", "2026-10-15T00:00:00",
+])
+def test_local_date_midnight_is_calendar_date(iso):
+    # meia-noite exata = data de calendário (R38): converter fuso a jogaria para o dia anterior
+    assert local_date(iso) == "2026-10-15"
+
+
+def test_local_date_non_midnight_still_converted():
+    assert local_date("2026-10-15T02:59:59.000Z") == "2026-10-14"
+    assert local_date("2026-10-15T00:00:01.000Z") == "2026-10-14"
 
 
 def test_signed_cents_uses_type_not_sign():

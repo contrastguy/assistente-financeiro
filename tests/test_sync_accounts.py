@@ -115,3 +115,10 @@ def test_null_number_stable_key(conn, fake_client):
 def test_null_number_two_accounts_not_merged(conn, fake_client):
     fake_client.accounts = [_card("p1", "Gold", None), _card("p2", "Gold", None)]
     assert len(set(_sync(conn, fake_client))) == 2
+
+
+def test_bill_due_date_midnight_utc_kept(conn, fake_client):
+    ids = _sync(conn, fake_client)
+    fake_client.bills = [{**fake_client.bills[0], "dueDate": "2026-11-20T00:00:00.000Z"}]
+    sync_bills(conn, fake_client, ids[1], fake_client.accounts[1]["id"])
+    assert conn.execute("select due_date from bills").fetchone()[0] == "2026-11-20"

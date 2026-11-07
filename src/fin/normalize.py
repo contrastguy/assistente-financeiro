@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
@@ -16,7 +16,18 @@ def to_cents(value: float | str | int | None) -> int | None:
     return int((Decimal(str(value)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+# Meia-noite exata em UTC (ou sem fuso): a Pluggy usa esse formato para datas de calendário.
+_MIDNIGHT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T00:00:00(\.0+)?(Z|\+00:00)?")
+
+
 def local_date(iso: str) -> str:
+    """Data local (America/Sao_Paulo) de um instante ISO.
+
+    Meia-noite exata (`T00:00:00`, com ou sem `.000`, `Z` ou `+00:00`) é data de calendário:
+    devolve a própria data, sem converter fuso (que a jogaria para o dia anterior).
+    """
+    if _MIDNIGHT_RE.fullmatch(iso):
+        return date.fromisoformat(iso[:10]).isoformat()
     dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         return dt.date().isoformat()

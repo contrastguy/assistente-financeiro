@@ -173,7 +173,7 @@ def test_investment_transactions_idempotent(conn, fake_client):
     ).fetchall()
     assert len(rows) == 2 and {r["pid"] for r in rows} == {ID1}
     buy = rows[0]
-    assert (buy["date"], buy["type"], buy["quantity"]) == ("2026-01-31", "BUY", 5)
+    assert (buy["date"], buy["type"], buy["quantity"]) == ("2026-02-01", "BUY", 5)  # meia-noite UTC = data (R38)
     assert (buy["value_cents"], buy["amount_cents"]) == (96000, 480000)
 
 
