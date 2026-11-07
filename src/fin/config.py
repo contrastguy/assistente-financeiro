@@ -6,7 +6,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
+
+DEFAULT_DB_PATH = "data/fin.db"
 
 
 class ConfigError(Exception):
@@ -27,6 +29,15 @@ class Settings:
         )
 
 
+def _environ(env: Mapping[str, str] | None) -> Mapping[str, str]:
+    if env is None:
+        # usecwd: o .env é procurado a partir do diretório atual (a tarefa agendada roda
+        # na raiz do projeto), não do diretório deste módulo
+        load_dotenv(find_dotenv(usecwd=True))
+        return os.environ
+    return env
+
+
 def _required(env: Mapping[str, str], name: str) -> str:
     value = (env.get(name) or "").strip()
     if not value:
@@ -34,14 +45,20 @@ def _required(env: Mapping[str, str], name: str) -> str:
     return value
 
 
+def _db_path(env: Mapping[str, str]) -> Path:
+    return Path((env.get("FIN_DB_PATH") or "").strip() or DEFAULT_DB_PATH)
+
+
+def load_db_path(env: Mapping[str, str] | None = None) -> Path:
+    """Só o caminho do banco: comandos que não falam com a Pluggy não exigem as credenciais."""
+    return _db_path(_environ(env))
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
-    if env is None:
-        load_dotenv()
-        env = os.environ
+    env = _environ(env)
     client_id = _required(env, "PLUGGY_CLIENT_ID")
     client_secret = _required(env, "PLUGGY_CLIENT_SECRET")
     items = [i.strip() for i in _required(env, "PLUGGY_ITEM_IDS").split(",") if i.strip()]
     if not items:
         raise ConfigError("Variável de ambiente ausente: PLUGGY_ITEM_IDS")
-    db_path = Path((env.get("FIN_DB_PATH") or "").strip() or "data/fin.db")
-    return Settings(client_id, client_secret, items, db_path)
+    return Settings(client_id, client_secret, items, _db_path(env))

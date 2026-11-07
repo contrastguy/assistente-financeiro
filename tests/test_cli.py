@@ -1,0 +1,244 @@
+import json
+from datetime import date
+from pathlib import Path
+
+import pytest
+import respx
+from typer.testing import CliRunner
+
+from conftest import load_fixture
+from fin import cli
+from fin.cli import app, format_brl
+from fin.db import connect, migrate
+
+SECRET = "s3cr3t-value-xyz"
+ITEM = "11111111-1111-4111-8111-111111111111"
+OFX = Path(__file__).parent / "fixtures" / "ofx" / "inter_v2.ofx"
+
+
+@pytest.fixture
+def db_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # nenhum .env real é lido
+    monkeypatch.setenv("PLUGGY_CLIENT_ID", "cid")
+    monkeypatch.setenv("PLUGGY_CLIENT_SECRET", SECRET)
+    monkeypatch.setenv("PLUGGY_ITEM_IDS", ITEM)
+    path = tmp_path / "dados" / "fin.db"
+    monkeypatch.setenv("FIN_DB_PATH", str(path))
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 7))
+    return path
+
+
+@pytest.fixture
+def cli_runner():
+    return CliRunner()
+
+
+@pytest.fixture
+def use_fake(monkeypatch, fake_client):
+    monkeypatch.setattr(cli, "client_factory", lambda settings: fake_client)
+    return fake_client
+
+
+def _seed(path, accounts=(), txs=()):
+    conn = connect(path)
+    migrate(conn)
+    for key, name, cents in accounts:
+        conn.execute(
+            "insert into accounts(account_key, type, subtype, name, number_tail, balance_cents,"
+            " updated_at) values (?, 'BANK', 'CHECKING_ACCOUNT', ?, '', ?, 'x')",
+            (key, name, cents))
+    for i, (day, desc, cents) in enumerate(txs):
+        conn.execute(
+            "insert into transactions(account_id, source, external_id, date, description,"
+            " amount_cents, status, imported_at) values (1, 'ofx', ?, ?, ?, ?, 'POSTED', 'x')",
+            (f"e{i}", day, desc, cents))
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("cents,text", [
+    (0, "R$ 0,00"),
+    (5, "R$ 0,05"),
+    (-5, "-R$ 0,05"),
+    (123456, "R$ 1.234,56"),
+    (-123456, "-R$ 1.234,56"),
+    (123456789, "R$ 1.234.567,89"),
+    (100000000, "R$ 1.000.000,00"),
+])
+def test_format_brl(cents, text):
+    assert format_brl(cents) == text
+
+
+def test_cli_sync_ok_exit_0_and_commits(cli_runner, db_path, use_fake):
+    res = cli_runner.invoke(app, ["sync"])
+    assert res.exit_code == 0, res.output
+    assert ITEM in res.stdout and "OK" in res.stdout
+    conn = connect(db_path)
+    assert conn.execute("select count(*) from accounts").fetchone()[0] == 2
+    assert conn.execute("select count(*) from sync_runs where ok=1").fetchone()[0] == 1
+
+
+def test_cli_sync_exit_code_1_on_error(cli_runner, db_path, use_fake):
+    use_fake.item = load_fixture("item_expired.json")
+    res = cli_runner.invoke(app, ["sync"])
+    assert res.exit_code == 1
+    assert "ERRO" in res.stdout and "Traceback" not in res.output
+
+
+def test_cli_sync_exit_1_on_health_erro_even_if_collected(cli_runner, db_path, use_fake):
+    use_fake.item = {**use_fake.item, "status": "OUTDATED"}
+    res = cli_runner.invoke(app, ["sync", "--json"])
+    assert res.exit_code == 1
+    [row] = json.loads(res.stdout)
+    assert row["ok"] is True and row["health_level"] == "ERRO"
+
+
+def test_cli_sync_json(cli_runner, db_path, use_fake):
+    res = cli_runner.invoke(app, ["sync", "--json"])
+    assert res.exit_code == 0
+    assert json.loads(res.stdout) == [
+        {"item_id": ITEM, "ok": True, "health_level": "OK",
+         "message": json.loads(res.stdout)[0]["message"]}]
+
+
+def test_cli_gastos_json(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Carteira", "Carteira", 0)], txs=[
+        ("2026-10-03", "Padaria", -1050), ("2026-10-20", "Padaria", -200),
+        ("2026-09-30", "Padaria", -999)])
+    res = cli_runner.invoke(app, ["gastos", "--mes", "2026-10", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert isinstance(data, list)
+    assert data == [{"category": "Sem categoria", "total_cents": 1250}]
+
+
+def test_cli_gastos_default_month_and_table(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Carteira", "Carteira", 0)],
+          txs=[("2026-11-02", "Café", -123456)])
+    res = cli_runner.invoke(app, ["gastos"])
+    assert res.exit_code == 0
+    assert "Sem categoria" in res.stdout and "R$ 1.234,56" in res.stdout
+
+
+def test_cli_gastos_invalid_month(cli_runner, db_path):
+    res = cli_runner.invoke(app, ["gastos", "--mes", "2026-13"])
+    assert res.exit_code == 1
+    assert "AAAA-MM" in res.stderr and "Traceback" not in res.output
+
+
+def test_cli_money_format(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Carteira", "Carteira", 123456),
+                             ("manual:Cheque", "Cheque", -50)])
+    res = cli_runner.invoke(app, ["saldo"])
+    assert res.exit_code == 0
+    assert "R$ 1.234,56" in res.stdout and "-R$ 0,50" in res.stdout
+    res = cli_runner.invoke(app, ["saldo", "--json"])
+    assert {r["name"]: r["balance_cents"] for r in json.loads(res.stdout)} == {
+        "Carteira": 123456, "Cheque": -50}
+
+
+def test_read_only_commands_do_not_need_pluggy_vars(cli_runner, db_path, monkeypatch):
+    for var in ("PLUGGY_CLIENT_ID", "PLUGGY_CLIENT_SECRET", "PLUGGY_ITEM_IDS"):
+        monkeypatch.delenv(var)
+    for args in (["saldo"], ["status"], ["faturas"], ["investimentos"], ["regra", "list"],
+                 ["gastos", "--mes", "2026-10"]):
+        res = cli_runner.invoke(app, args)
+        assert res.exit_code == 0, (args, res.output)
+
+
+def test_cli_sync_config_error(cli_runner, db_path, monkeypatch):
+    monkeypatch.delenv("PLUGGY_ITEM_IDS")
+    res = cli_runner.invoke(app, ["sync"])
+    assert res.exit_code == 1
+    assert "PLUGGY_ITEM_IDS" in res.stderr
+    assert SECRET not in res.output and "Traceback" not in res.output
+
+
+def test_cli_never_prints_secret(cli_runner, db_path):
+    # fábrica real (PluggyClient); a Pluggy recusa as credenciais e ecoa o secret no corpo
+    with respx.mock(base_url="https://api.pluggy.ai") as mock:
+        mock.post("/auth").respond(
+            401, json={"code": "INVALID_CREDENTIALS", "message": f"bad secret {SECRET}"})
+        for args in (["sync"], ["sync", "--json"]):
+            res = cli_runner.invoke(app, args)
+            assert res.exit_code == 1
+            assert SECRET not in res.stdout and SECRET not in res.stderr
+            assert "INVALID_CREDENTIALS" in res.stdout
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 1 and SECRET not in res.output
+
+
+def test_cli_status(cli_runner, db_path, use_fake):
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 0 and "Inter" in res.stdout
+    res = cli_runner.invoke(app, ["status", "--json"])
+    [row] = json.loads(res.stdout)
+    assert row["item_id"] == ITEM and row["health_level"] == "OK" and row["last_ok_sync"]
+
+    use_fake.item = load_fixture("item_expired.json")
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 1 and "ERRO" in res.stdout
+
+
+def test_cli_status_ignores_erro_of_inactive_item(cli_runner, db_path, use_fake, monkeypatch):
+    use_fake.item = load_fixture("item_expired.json")
+    cli_runner.invoke(app, ["sync"])
+    monkeypatch.setenv("PLUGGY_ITEM_IDS", "outro-item")
+    use_fake.item = {**load_fixture("item.json"), "id": "outro-item"}
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 0, res.output
+    assert "inativo" in res.stdout
+
+
+def test_cli_faturas_e_investimentos(cli_runner, db_path, use_fake):
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["faturas"])
+    assert res.exit_code == 0 and "R$ 1.209,50" in res.stdout and "20/11/2026" in res.stdout
+    res = cli_runner.invoke(app, ["faturas", "--json"])
+    assert json.loads(res.stdout)[0]["total_cents"] == 120950
+    res = cli_runner.invoke(app, ["investimentos"])
+    assert res.exit_code == 0 and "FIXED_INCOME" in res.stdout and "R$ " in res.stdout
+    res = cli_runner.invoke(app, ["investimentos", "--json"])
+    data = json.loads(res.stdout)
+    assert set(data) == {"by_type", "assets"} and data["assets"]
+
+
+def test_cli_import_ofx(cli_runner, db_path):
+    res = cli_runner.invoke(app, ["import-ofx", str(OFX), "--nova-conta", "Inter OFX"])
+    assert res.exit_code == 0, res.output
+    assert "3" in res.stdout
+    res = cli_runner.invoke(app, ["import-ofx", str(OFX), "--nova-conta", "Inter OFX", "--json"])
+    assert json.loads(res.stdout) == {"inserted": 0, "skipped": 3, "duplicates": 0}
+    conn = connect(db_path)
+    assert conn.execute("select count(*) from transactions").fetchone()[0] == 3
+
+
+def test_cli_import_ofx_requires_exactly_one_target(cli_runner, db_path):
+    for extra in ([], ["--conta", "1", "--nova-conta", "X"]):
+        res = cli_runner.invoke(app, ["import-ofx", str(OFX), *extra])
+        assert res.exit_code == 1
+        assert "--conta" in res.stderr and "Traceback" not in res.output
+
+
+def test_cli_import_ofx_errors(cli_runner, db_path, tmp_path):
+    res = cli_runner.invoke(app, ["import-ofx", str(OFX), "--conta", "99"])
+    assert res.exit_code == 1 and "99" in res.stderr
+    res = cli_runner.invoke(app, ["import-ofx", str(tmp_path / "nao.ofx"), "--nova-conta", "X"])
+    assert res.exit_code == 1 and "Traceback" not in res.output and res.stderr
+
+
+def test_cli_regra(cli_runner, db_path):
+    res = cli_runner.invoke(app, ["regra", "add", "padaria", "Alimentação"])
+    assert res.exit_code == 0, res.output
+    conn = connect(db_path)  # prova o commit
+    assert tuple(conn.execute("select pattern, category from category_rules").fetchall()[0]) == (
+        "padaria", "Alimentação")
+    res = cli_runner.invoke(app, ["regra", "list", "--json"])
+    [rule] = json.loads(res.stdout)
+    assert rule["pattern"] == "padaria" and rule["category"] == "Alimentação"
+    assert "Alimentação" in cli_runner.invoke(app, ["regra", "list"]).stdout
+    res = cli_runner.invoke(app, ["regra", "add", " ", "X"])
+    assert res.exit_code == 1 and res.stderr

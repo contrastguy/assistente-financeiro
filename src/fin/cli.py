@@ -1,0 +1,266 @@
+"""CLI `fin`: sync com a Pluggy, consultas, import OFX e regras de categoria.
+
+Só `sync` exige as credenciais da Pluggy; os demais comandos leem apenas FIN_DB_PATH.
+Commits: `sync` (run_sync), `import-ofx` e `regra add`. Consultas não fazem commit.
+Erros conhecidos viram mensagem em stderr + exit 1, sem traceback e sem segredo.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Annotated, Any
+from zoneinfo import ZoneInfo
+
+import typer
+
+from fin import queries
+from fin.categories import add_rule, list_rules
+from fin.config import ConfigError, Settings, load_db_path, load_settings
+from fin.db import connect, migrate
+from fin.ofx_import import import_ofx
+from fin.pluggy.client import PluggyClient, PluggyError
+from fin.sync import run_sync
+
+_TZ = ZoneInfo("America/Sao_Paulo")
+_MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+
+app = typer.Typer(
+    help="Coletor de dados financeiros pessoais.",
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_enable=False,  # nada de traceback com variáveis locais
+)
+regra_app = typer.Typer(help="Regras de categoria.", no_args_is_help=True)
+app.add_typer(regra_app, name="regra")
+
+
+def _default_client_factory(settings: Settings) -> PluggyClient:
+    return PluggyClient(settings.client_id, settings.client_secret)
+
+
+# Os testes substituem esta fábrica; os comandos a leem na hora da chamada.
+client_factory: Callable[[Settings], Any] = _default_client_factory
+
+
+def _today() -> date:
+    return datetime.now(_TZ).date()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def format_brl(cents: int) -> str:
+    """Centavos em formato BR: 123456 -> 'R$ 1.234,56'; negativo -> '-R$ 1.234,56'."""
+    sign = "-" if cents < 0 else ""
+    reais, cent = divmod(abs(cents), 100)
+    return f"{sign}R$ {reais:,}".replace(",", ".") + f",{cent:02d}"
+
+
+def _money(cents: int | None) -> str:
+    return "-" if cents is None else format_brl(cents)
+
+
+def _br_date(iso: str | None) -> str:
+    return date.fromisoformat(iso[:10]).strftime("%d/%m/%Y") if iso else "-"
+
+
+JsonOpt = Annotated[bool, typer.Option("--json", help="Imprime JSON em vez de tabela.")]
+
+
+def _print_json(data: Any) -> None:
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@contextmanager
+def _errors() -> Iterator[None]:
+    """Erros conhecidos -> mensagem em português no stderr e exit 1 (sem traceback)."""
+    try:
+        yield
+    except (ConfigError, ValueError, PluggyError, sqlite3.Error) as exc:
+        msg = str(exc)  # já sem segredo: ConfigError nomeia a variável, PluggyError só status/code/path
+    except OSError as exc:
+        msg = f"não foi possível acessar {exc.filename or 'o arquivo'}: {exc.strerror or type(exc).__name__}"
+    else:
+        return
+    typer.echo(f"Erro: {msg}", err=True)
+    raise typer.Exit(1)
+
+
+@contextmanager
+def _open(db_path: Path) -> Iterator[sqlite3.Connection]:
+    conn = connect(db_path)
+    try:
+        migrate(conn)
+        yield conn
+    finally:
+        conn.close()  # sem commit: o que não foi comitado é descartado
+
+
+@app.command()
+def sync(json_out: JsonOpt = False) -> None:
+    """Sincroniza os itens da Pluggy listados em PLUGGY_ITEM_IDS."""
+    with _errors():
+        settings = load_settings()
+        client = client_factory(settings)
+        with _open(settings.db_path) as conn:
+            results = run_sync(conn, client, settings.item_ids, _today(), _now())
+            levels = dict(conn.execute("SELECT id, health_level FROM items").fetchall())
+    rows = [{"item_id": r.item_id, "ok": r.ok, "health_level": levels.get(r.item_id),
+             "message": r.message} for r in results]
+    if json_out:
+        _print_json(rows)
+    else:
+        for r in rows:
+            mark = "" if r["ok"] else " [falhou]"
+            typer.echo(f"{r['health_level'] or '?':<5} {r['item_id']}{mark}  {r['message']}")
+    if any(not r["ok"] or r["health_level"] == "ERRO" for r in rows):
+        raise typer.Exit(1)
+
+
+@app.command()
+def status(json_out: JsonOpt = False) -> None:
+    """Saúde de cada conexão e último sync bem-sucedido."""
+    with _errors(), _open(load_db_path()) as conn:
+        rows = queries.status(conn)
+        active = {r[0] for r in conn.execute("SELECT id FROM items WHERE active=1")}
+    for r in rows:
+        r["active"] = r["item_id"] in active
+    if json_out:
+        _print_json(rows)
+    else:
+        if not rows:
+            typer.echo("Nenhum item sincronizado ainda.")
+        for r in rows:
+            inactive = "" if r["active"] else " [inativo]"
+            typer.echo(f"{r['health_level']:<5} {r['connector_name']} ({r['item_id']}){inactive}"
+                       f"  {r['health_message']}  Último sync OK: {r['last_ok_sync'] or 'nunca'}")
+    # item inativo (removido/renovado) não alarma: o ERRO dele ficou no passado
+    if any(r["active"] and r["health_level"] == "ERRO" for r in rows):
+        raise typer.Exit(1)
+
+
+@app.command()
+def saldo(json_out: JsonOpt = False) -> None:
+    """Saldo de cada conta."""
+    with _errors(), _open(load_db_path()) as conn:
+        rows = queries.balances(conn)
+    if json_out:
+        return _print_json(rows)
+    if not rows:
+        typer.echo("Nenhuma conta.")
+    for r in rows:
+        line = f"{r['name']:<28} {r['type']}/{r['subtype']:<18} {_money(r['balance_cents']):>16}"
+        if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
+            line += (f"  limite disponível {_money(r['available_limit_cents'])}"
+                     f" de {_money(r['credit_limit_cents'])}")
+        typer.echo(line)
+
+
+@app.command()
+def gastos(
+    mes: Annotated[str | None, typer.Option("--mes", help="Mês AAAA-MM (padrão: o atual).")] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Gastos por categoria no mês."""
+    with _errors():
+        month = mes or _today().strftime("%Y-%m")
+        if not _MONTH_RE.fullmatch(month):
+            raise ValueError(f"mês inválido: {month!r}; use AAAA-MM.")
+        with _open(load_db_path()) as conn:
+            rows = queries.spending(conn, month)
+    if json_out:
+        return _print_json(rows)
+    typer.echo(f"Gastos de {month[5:]}/{month[:4]}:")
+    for r in rows:
+        typer.echo(f"  {r['category']:<32} {_money(r['total_cents']):>16}")
+    typer.echo(f"  {'Total':<32} {_money(sum(r['total_cents'] for r in rows)):>16}")
+
+
+@app.command()
+def faturas(json_out: JsonOpt = False) -> None:
+    """Faturas de cartão a vencer."""
+    with _errors(), _open(load_db_path()) as conn:
+        rows = queries.upcoming_bills(conn, _today())
+    if json_out:
+        return _print_json(rows)
+    if not rows:
+        typer.echo("Nenhuma fatura a vencer.")
+    for r in rows:
+        typer.echo(f"{_br_date(r['due_date'])}  {r['account_name']:<28} "
+                   f"{_money(r['total_cents']):>16}  mínimo {_money(r['minimum_cents'])}")
+
+
+@app.command()
+def investimentos(json_out: JsonOpt = False) -> None:
+    """Resumo dos investimentos por tipo e por ativo."""
+    with _errors(), _open(load_db_path()) as conn:
+        data = queries.investments_summary(conn)
+    if json_out:
+        return _print_json(data)
+    if not data["assets"]:
+        typer.echo("Nenhum investimento.")
+        return
+    typer.echo("Por tipo:")
+    for t in data["by_type"]:
+        typer.echo(f"  {t['type']:<20} {_money(t['balance_cents']):>16}"
+                   f"  aplicado {_money(t['invested_cents'])}  ({t['count']} ativos)")
+    typer.echo("Ativos:")
+    for a in data["assets"]:
+        kind = a["type"] + (f"/{a['subtype']}" if a["subtype"] else "")
+        due = f"  vence {_br_date(a['due_date'])}" if a["due_date"] else ""
+        typer.echo(f"  {a['name']:<32} {kind:<24} {_money(a['balance_cents']):>16}{due}")
+
+
+@app.command("import-ofx")
+def import_ofx_cmd(
+    arquivo: Annotated[Path, typer.Argument(help="Arquivo OFX exportado do banco.")],
+    conta: Annotated[int | None, typer.Option("--conta", help="ID interno de uma conta existente.")] = None,
+    nova_conta: Annotated[str | None, typer.Option("--nova-conta", help="Nome de uma conta manual (criada se não existir).")] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Importa um extrato OFX (caminho de exceção quando a conexão Pluggy quebra)."""
+    with _errors():
+        if (conta is None) == (nova_conta is None):
+            raise ValueError("informe exatamente um: --conta ID ou --nova-conta NOME.")
+        with _open(load_db_path()) as conn:
+            report = import_ofx(conn, arquivo, account_id=conta, new_account_name=nova_conta)
+            conn.commit()
+    if json_out:
+        return _print_json(asdict(report))
+    typer.echo(f"Importadas: {report.inserted}. Já existentes (ignoradas): {report.skipped}."
+               f" Marcadas como duplicata: {report.duplicates}.")
+
+
+@regra_app.command("add")
+def regra_add(
+    padrao: Annotated[str, typer.Argument(help="Trecho da descrição (sem diferenciar maiúsculas/acentos).")],
+    categoria: Annotated[str, typer.Argument(help="Categoria atribuída.")],
+    json_out: JsonOpt = False,
+) -> None:
+    """Cria uma regra de categoria (vale também para o passado)."""
+    with _errors(), _open(load_db_path()) as conn:
+        rule_id = add_rule(conn, padrao, categoria)
+        conn.commit()
+    if json_out:
+        return _print_json({"id": rule_id, "pattern": padrao, "category": categoria})
+    typer.echo(f"Regra {rule_id} criada: \"{padrao}\" -> {categoria}")
+
+
+@regra_app.command("list")
+def regra_list(json_out: JsonOpt = False) -> None:
+    """Lista as regras de categoria."""
+    with _errors(), _open(load_db_path()) as conn:
+        rows = list_rules(conn)
+    if json_out:
+        return _print_json(rows)
+    if not rows:
+        typer.echo("Nenhuma regra.")
+    for r in rows:
+        typer.echo(f"{r['id']:>4}  \"{r['pattern']}\" -> {r['category']}")
