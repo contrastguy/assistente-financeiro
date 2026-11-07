@@ -1,0 +1,164 @@
+"""Import OFX de exceção: caminho manual de último recurso quando a conexão Pluggy quebra.
+
+Não faz commit: o chamador (CLI) é dono da transação.
+
+Decisões:
+- Bancos brasileiros exportam OFX v1 (SGML) em cp1252. O ofxtools não aplica o
+  CHARSET do cabeçalho de forma confiável, então decodificamos nós mesmos e
+  reescrevemos ENCODING/CHARSET antes do parse. OFX v2 (XML) vai direto ao ofxtools.
+- A data é a data local escrita no arquivo (AAAAMMDD de DTPOSTED); offset
+  como [-3:BRT] é ignorado de propósito, sem conversão para UTC.
+- Descrição: MEMO, com NAME como reserva.
+- FITID ausente (alguns exports do Bradesco): id fallback determinístico
+  "FB-" + sha1(data|centavos|descrição|ordinal)[:16], onde ordinal conta as
+  ocorrências da mesma tupla (data, centavos, descrição) dentro do arquivo, na ordem.
+- duplicates: conta só as linhas desta importação marcadas por reconcile (não o retorno
+  bruto dele, que também pode marcar linhas OFX de importações anteriores).
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from ofxtools.Parser import OFXTree
+
+from fin.normalize import to_cents
+from fin.reconcile import reconcile
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    inserted: int
+    skipped: int
+    duplicates: int
+
+
+def _decode_sgml(raw: bytes) -> bytes:
+    """Decodifica SGML (cp1252, ou utf-8 se válido e não-ASCII) e normaliza o cabeçalho."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")
+    text = re.sub(r"(?im)^ENCODING:.*$", "ENCODING:UTF-8", text)
+    text = re.sub(r"(?im)^CHARSET:.*$", "CHARSET:NONE", text)
+    return text.encode("utf-8")
+
+
+def _parse(path: Path) -> OFXTree:
+    raw = path.read_bytes()
+    if not raw.lstrip()[:5].lower() == b"<?xml":
+        raw = _decode_sgml(raw)
+    tree = OFXTree()
+    try:
+        tree.parse(io.BytesIO(raw))
+    except Exception as exc:  # ofxtools levanta tipos variados; não vazar conteúdo
+        raise ValueError(f"Arquivo OFX inválido ou ilegível: {path.name}") from exc
+    return tree
+
+
+def _text(el, tag: str) -> str | None:
+    child = el.find(tag)
+    if child is None or child.text is None:
+        return None
+    return child.text.strip() or None
+
+
+def _transactions(path: Path):
+    """Retorna (lista de (fitid|None, data, centavos, descrição), saldo_centavos|None)."""
+    root = _parse(path).getroot()
+    stmts = root.findall(".//STMTTRN")
+    out = []
+    for st in stmts:
+        raw_date = _text(st, "DTPOSTED")
+        raw_amt = _text(st, "TRNAMT")
+        if not raw_date or not raw_amt:
+            raise ValueError(f"Transação OFX sem data ou valor: {path.name}")
+        try:
+            day = datetime.strptime(raw_date[:8], "%Y%m%d").date().isoformat()
+            cents = to_cents(raw_amt.replace(",", "."))
+        except Exception as exc:
+            raise ValueError(f"Data ou valor OFX inválido: {path.name}") from exc
+        desc = _text(st, "MEMO") or _text(st, "NAME") or ""
+        out.append((_text(st, "FITID"), day, cents, desc))
+    if root.find(".//BANKTRANLIST") is None and not stmts:
+        raise ValueError(f"Arquivo OFX sem lista de transações: {path.name}")
+    bal = None
+    bal_text = _text(root, ".//LEDGERBAL/BALAMT") if root.find(".//LEDGERBAL/BALAMT") is not None else None
+    if bal_text:
+        try:
+            bal = to_cents(bal_text.replace(",", "."))
+        except Exception:
+            bal = None
+    return out, bal
+
+
+def _external_ids(account_id: int, txs) -> list[str]:
+    seen: dict[tuple, int] = {}
+    ids = []
+    for fitid, day, cents, desc in txs:
+        if fitid:
+            ids.append(f"{account_id}:{fitid}")
+            continue
+        key = (day, cents, desc)
+        ordinal = seen.get(key, 0)
+        seen[key] = ordinal + 1
+        digest = hashlib.sha1(f"{day}|{cents}|{desc}|{ordinal}".encode()).hexdigest()[:16]
+        ids.append(f"{account_id}:FB-{digest}")
+    return ids
+
+
+def import_ofx(
+    conn: sqlite3.Connection,
+    path: Path,
+    account_id: int | None = None,
+    new_account_name: str | None = None,
+) -> ImportReport:
+    if (account_id is None) == (new_account_name is None):
+        raise ValueError("Informe exatamente um: account_id ou new_account_name.")
+    path = Path(path)
+    txs, balance = _transactions(path)  # parse antes de tocar no banco
+
+    now = datetime.now().isoformat(timespec="seconds")
+    if account_id is not None:
+        if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
+            raise ValueError(f"Conta {account_id} não encontrada.")
+    else:
+        key = f"manual:{new_account_name}"
+        row = conn.execute("SELECT id FROM accounts WHERE account_key = ?", (key,)).fetchone()
+        if row:
+            account_id = row[0]
+        else:
+            account_id = conn.execute(
+                "INSERT INTO accounts (account_key,type,subtype,name,number_tail,balance_cents,updated_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", balance or 0, now),
+            ).lastrowid
+
+    inserted = skipped = 0
+    new_ids: list[int] = []
+    for ext_id, (_fitid, day, cents, desc) in zip(_external_ids(account_id, txs), txs):
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO transactions (account_id,source,external_id,date,description,"
+            "amount_cents,pluggy_category,status,imported_at) VALUES (?,?,?,?,?,?,NULL,'POSTED',?)",
+            (account_id, "ofx", ext_id, day, desc, cents, now),
+        )
+        if cur.rowcount:
+            inserted += 1
+            new_ids.append(cur.lastrowid)
+        else:
+            skipped += 1
+
+    reconcile(conn, account_id)
+    duplicates = 0
+    if new_ids:
+        marks = ",".join("?" * len(new_ids))
+        duplicates = conn.execute(
+            f"SELECT count(*) FROM transactions WHERE duplicate_of IS NOT NULL AND id IN ({marks})",
+            new_ids,
+        ).fetchone()[0]
+    return ImportReport(inserted, skipped, duplicates)

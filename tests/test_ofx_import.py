@@ -1,0 +1,121 @@
+from pathlib import Path
+
+import pytest
+
+from fin.ofx_import import ImportReport, import_ofx
+
+OFX = Path(__file__).parent / "fixtures" / "ofx"
+BRADESCO = OFX / "bradesco_v1_latin1.ofx"
+INTER = OFX / "inter_v2.ofx"
+
+
+def _rows(conn, account_id):
+    rows = conn.execute(
+        "SELECT external_id, date, description, amount_cents, status, pluggy_category "
+        "FROM transactions WHERE account_id = ? AND source = 'ofx' ORDER BY external_id",
+        (account_id,),
+    ).fetchall()
+    return [tuple(r) for r in rows]
+
+
+def test_import_bradesco_v1_latin1(conn):
+    report = import_ofx(conn, BRADESCO, new_account_name="Bradesco manual")
+    assert report == ImportReport(inserted=3, skipped=0, duplicates=0)
+    acc = conn.execute(
+        "SELECT id, account_key, type, subtype, name, number_tail, balance_cents "
+        "FROM accounts WHERE account_key = 'manual:Bradesco manual'"
+    ).fetchone()
+    assert tuple(acc)[2:] == ("BANK", "CHECKING_ACCOUNT", "Bradesco manual", "", 144176)
+    rows = _rows(conn, acc[0])
+    assert rows == [
+        (f"{acc[0]}:BRD0001", "2026-11-03", "PAGTO ELETRÔNICO", -4590, "POSTED", None),
+        (f"{acc[0]}:BRD0002", "2026-11-04", "SALARIO NOVEMBRO", 150000, "POSTED", None),
+        (f"{acc[0]}:BRD0003", "2026-11-05", "COMPRA CARTÃO", -1234, "POSTED", None),
+    ]
+
+
+def test_reimport_is_skipped(conn):
+    import_ofx(conn, BRADESCO, new_account_name="B")
+    aid = conn.execute("SELECT id FROM accounts WHERE account_key='manual:B'").fetchone()[0]
+    again = import_ofx(conn, BRADESCO, account_id=aid)
+    assert again == ImportReport(inserted=0, skipped=3, duplicates=0)
+    # nova conta com o mesmo nome reaproveita a existente
+    third = import_ofx(conn, BRADESCO, new_account_name="B")
+    assert third.inserted == 0 and third.skipped == 3
+    assert conn.execute("SELECT count(*) FROM accounts").fetchone()[0] == 1
+
+
+def test_import_dedups_against_pluggy(conn):
+    conn.execute("INSERT INTO items VALUES ('it',1,'B',1,'UPDATED',NULL,NULL,NULL,'OK','','2026-11-01')")
+    conn.execute(
+        "INSERT INTO accounts (id,account_key,type,subtype,name,number_tail,balance_cents,updated_at)"
+        " VALUES (1,'k','BANK','CHECKING_ACCOUNT','c','1234',0,'2026-11-01')"
+    )
+    conn.execute(
+        "INSERT INTO transactions (account_id,source,external_id,item_id,date,description,"
+        "amount_cents,status,imported_at) VALUES (1,'pluggy','p1','it','2026-11-04',"
+        "'Pagto',-4590,'POSTED','2026-11-05')"
+    )
+    report = import_ofx(conn, BRADESCO, account_id=1)
+    assert report == ImportReport(inserted=3, skipped=0, duplicates=1)
+    dup = conn.execute(
+        "SELECT amount_cents FROM transactions WHERE duplicate_of IS NOT NULL"
+    ).fetchall()
+    assert [tuple(r) for r in dup] == [(-4590,)]
+
+
+def test_requires_exactly_one_target(conn):
+    with pytest.raises(ValueError):
+        import_ofx(conn, BRADESCO)
+    with pytest.raises(ValueError):
+        import_ofx(conn, BRADESCO, account_id=1, new_account_name="x")
+
+
+def test_unknown_account_id_raises(conn):
+    with pytest.raises(ValueError, match="não encontrada"):
+        import_ofx(conn, BRADESCO, account_id=99)
+
+
+def test_import_inter_v2_utf8_without_fitid(conn):
+    """Sem FITID o id é derivado; idênticas no mesmo arquivo ganham ordinal e não colapsam."""
+    report = import_ofx(conn, INTER, new_account_name="Inter")
+    assert report.inserted == 3
+    aid = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    ids = [r[0] for r in _rows(conn, aid)]
+    assert len(set(ids)) == 3
+    assert {r[1] for r in _rows(conn, aid)} == {"2026-11-02"}
+    assert import_ofx(conn, INTER, account_id=aid).skipped == 3
+
+
+def test_fitid_present_and_missing_mixed_ids_stable(conn):
+    import_ofx(conn, INTER, new_account_name="Inter")
+    aid = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    ids = sorted(r[0] for r in _rows(conn, aid))
+    assert f"{aid}:INT0001" in ids
+
+
+def test_date_is_as_written_not_utc(conn):
+    assert b"20261104235900[-3:BRT]" in BRADESCO.read_bytes()
+    import_ofx(conn, BRADESCO, new_account_name="L")
+    aid = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    assert ("2026-11-04" in {r[1] for r in _rows(conn, aid)})  # 23:59 -03 não vira dia 05
+
+
+def test_malformed_ofx_raises_valueerror(conn, tmp_path):
+    f = tmp_path / "ruim.ofx"
+    f.write_bytes(b"isto nao e ofx SEGREDO123")
+    with pytest.raises(ValueError) as exc:
+        import_ofx(conn, f, new_account_name="X")
+    assert "ruim.ofx" in str(exc.value)
+    assert "SEGREDO123" not in str(exc.value)
+    assert conn.execute("SELECT count(*) FROM accounts").fetchone()[0] == 0
+
+
+def test_header_charset_normalized(conn, tmp_path):
+    """Cabeçalho v1 com CHARSET:1252 e acentos cp1252 sobrevive (caminho de normalização)."""
+    raw = BRADESCO.read_bytes()
+    assert b"CHARSET:1252" in raw and b"\xd4" in raw
+    import_ofx(conn, BRADESCO, new_account_name="N")
+    assert conn.execute(
+        "SELECT count(*) FROM transactions WHERE description = 'PAGTO ELETRÔNICO'"
+    ).fetchone()[0] == 1
