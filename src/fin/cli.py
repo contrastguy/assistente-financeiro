@@ -160,7 +160,8 @@ def status(json_out: JsonOpt = False) -> None:
             typer.echo("Nenhum item sincronizado ainda.")
         for r in rows:
             inactive = "" if r["active"] else " [inativo]"
-            typer.echo(f"{r['health_level']:<5} {r['connector_name']} ({r['item_id']}){inactive}"
+            typer.echo(f"{r['health_level']:<5} {r['connector_name']} (conector {r['connector_id']},"
+                       f" item {r['item_id']}){inactive}"
                        f"  {r['health_message']}  Último sync OK: {r['last_ok_sync'] or 'nunca'}"
                        f"  Consentimento até {_consent_date(r['consent_expires_at'])}"
                        f"  Atualizado no banco: {_br_datetime(r['last_updated_at'])}")

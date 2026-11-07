@@ -277,6 +277,7 @@ def test_cli_status_shows_consent_and_last_update(cli_runner, db_path, use_fake)
     res = cli_runner.invoke(app, ["status"])
     assert res.exit_code == 0
     assert "Consentimento até 01/03/2027" in res.stdout
+    assert "Inter (conector 823, item " in res.stdout  # dia-1: anotar connector.id/nome de cada item
     assert "Atualizado no banco: 06/11/2026 06:30" in res.stdout  # 09:30Z em São Paulo
     [row] = json.loads(cli_runner.invoke(app, ["status", "--json"]).stdout)
     assert row["consent_expires_at"] == "2027-03-01T12:00:00.000Z"

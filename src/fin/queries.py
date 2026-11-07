@@ -112,7 +112,7 @@ def investments_summary(conn: sqlite3.Connection) -> dict:
 
 def status(conn: sqlite3.Connection) -> list[dict]:
     return _rows(conn, """
-        SELECT i.id AS item_id, i.connector_name, i.health_level, i.health_message,
+        SELECT i.id AS item_id, i.connector_id, i.connector_name, i.health_level, i.health_message,
                i.checked_at, i.consent_expires_at, i.last_updated_at,
                (SELECT MAX(r.finished_at) FROM sync_runs r
                  WHERE r.item_id = i.id AND r.ok = 1) AS last_ok_sync

@@ -137,6 +137,7 @@ def test_status_includes_consent_and_last_update(conn):
     rows = {r["item_id"]: r for r in status(conn)}
     assert rows["i1"]["consent_expires_at"] == "2027-03-01T12:00:00.000Z"
     assert rows["i1"]["last_updated_at"] == "2026-11-06T09:30:00.000Z"
+    assert rows["i1"]["connector_id"] == 1
     assert rows["i2"]["consent_expires_at"] is None and rows["i2"]["last_updated_at"] is None
 
 
