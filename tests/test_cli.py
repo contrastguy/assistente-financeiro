@@ -242,3 +242,43 @@ def test_cli_regra(cli_runner, db_path):
     assert "Alimentação" in cli_runner.invoke(app, ["regra", "list"]).stdout
     res = cli_runner.invoke(app, ["regra", "add", " ", "X"])
     assert res.exit_code == 1 and res.stderr
+
+
+def test_cli_saldo_shows_internal_id(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Carteira", "Carteira", 100)])
+    res = cli_runner.invoke(app, ["saldo"])
+    assert res.exit_code == 0
+    assert res.stdout.split()[0] == "1"  # coluna ID (usar em import-ofx --conta)
+    [row] = json.loads(cli_runner.invoke(app, ["saldo", "--json"]).stdout)
+    assert row["id"] == 1
+
+
+def test_cli_status_shows_consent_and_last_update(cli_runner, db_path, use_fake):
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 0
+    assert "Consentimento até 01/03/2027" in res.stdout
+    assert "Atualizado no banco: 06/11/2026 06:30" in res.stdout  # 09:30Z em São Paulo
+    [row] = json.loads(cli_runner.invoke(app, ["status", "--json"]).stdout)
+    assert row["consent_expires_at"] == "2027-03-01T12:00:00.000Z"
+    assert row["last_updated_at"] == "2026-11-06T09:30:00.000Z"
+    assert row["renewal_warnings"] == []
+
+
+def test_cli_status_renewal_warning(cli_runner, db_path, use_fake, monkeypatch):
+    cli_runner.invoke(app, ["sync"])
+    # renovação que trocou o final do cartão: conta nova, a antiga fica no item inativo
+    monkeypatch.setenv("PLUGGY_ITEM_IDS", "novo-item")
+    use_fake.item = {**load_fixture("item.json"), "id": "novo-item"}
+    use_fake.accounts = [
+        {**use_fake.accounts[0], "id": "acc-n1"},
+        {**use_fake.accounts[1], "id": "acc-n2", "number": "xxxx9999"},
+    ]
+    use_fake.transactions = [{**t, "id": t["id"] + "-n"} for t in use_fake.transactions]
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["status"])
+    assert res.exit_code == 0, res.output
+    assert "AVISO" in res.stdout and "Mastercard Black" in res.stdout and "8670" in res.stdout
+    rows = {r["item_id"]: r for r in json.loads(cli_runner.invoke(app, ["status", "--json"]).stdout)}
+    [w] = rows[ITEM]["renewal_warnings"]
+    assert "8670" in w["message"] and rows["novo-item"]["renewal_warnings"] == []

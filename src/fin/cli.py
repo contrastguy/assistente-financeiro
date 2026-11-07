@@ -23,6 +23,7 @@ from fin import queries
 from fin.categories import add_rule, list_rules
 from fin.config import ConfigError, Settings, load_db_path, load_settings
 from fin.db import connect, migrate
+from fin.normalize import local_date
 from fin.ofx_import import import_ofx
 from fin.pluggy.client import PluggyClient, PluggyError
 from fin.sync import run_sync
@@ -69,6 +70,23 @@ def _money(cents: int | None) -> str:
 
 def _br_date(iso: str | None) -> str:
     return date.fromisoformat(iso[:10]).strftime("%d/%m/%Y") if iso else "-"
+
+
+def _consent_date(iso: str | None) -> str:
+    return _br_date(local_date(iso)) if iso else "-"
+
+
+def _br_datetime(iso: str | None) -> str:
+    """Instante ISO (UTC da Pluggy) em data/hora local; texto cru se não for ISO."""
+    if not iso:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(_TZ)
+    return dt.strftime("%d/%m/%Y %H:%M")
 
 
 JsonOpt = Annotated[bool, typer.Option("--json", help="Imprime JSON em vez de tabela.")]
@@ -126,12 +144,14 @@ def sync(json_out: JsonOpt = False) -> None:
 
 @app.command()
 def status(json_out: JsonOpt = False) -> None:
-    """Saúde de cada conexão e último sync bem-sucedido."""
+    """Saúde de cada conexão, validade do consentimento e último sync bem-sucedido."""
     with _errors(), _open(load_db_path()) as conn:
         rows = queries.status(conn)
         active = {r[0] for r in conn.execute("SELECT id FROM items WHERE active=1")}
+        warnings = queries.renewal_warnings(conn, _today())
     for r in rows:
         r["active"] = r["item_id"] in active
+        r["renewal_warnings"] = [w for w in warnings if w["item_id"] == r["item_id"]]
     if json_out:
         _print_json(rows)
     else:
@@ -140,7 +160,11 @@ def status(json_out: JsonOpt = False) -> None:
         for r in rows:
             inactive = "" if r["active"] else " [inativo]"
             typer.echo(f"{r['health_level']:<5} {r['connector_name']} ({r['item_id']}){inactive}"
-                       f"  {r['health_message']}  Último sync OK: {r['last_ok_sync'] or 'nunca'}")
+                       f"  {r['health_message']}  Último sync OK: {r['last_ok_sync'] or 'nunca'}"
+                       f"  Consentimento até {_consent_date(r['consent_expires_at'])}"
+                       f"  Atualizado no banco: {_br_datetime(r['last_updated_at'])}")
+        for w in warnings:
+            typer.echo(f"AVISO {w['message']}")
     # item inativo (removido/renovado) não alarma: o ERRO dele ficou no passado
     if any(r["active"] and r["health_level"] == "ERRO" for r in rows):
         raise typer.Exit(1)
@@ -155,8 +179,8 @@ def saldo(json_out: JsonOpt = False) -> None:
         return _print_json(rows)
     if not rows:
         typer.echo("Nenhuma conta.")
-    for r in rows:
-        line = f"{r['name']:<28} {r['type']}/{r['subtype']:<18} {_money(r['balance_cents']):>16}"
+    for r in rows:  # ID: usar em `fin import-ofx --conta ID`
+        line = f"{r['id']:>4}  {r['name']:<28} {r['type']}/{r['subtype']:<18} {_money(r['balance_cents']):>16}"
         if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
             line += (f"  limite disponível {_money(r['available_limit_cents'])}"
                      f" de {_money(r['credit_limit_cents'])}")

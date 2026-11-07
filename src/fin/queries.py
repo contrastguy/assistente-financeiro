@@ -5,7 +5,7 @@ Conexoes devem vir de fin.db.connect (registra `fold`, usada pela view v_transac
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 
 from fin.normalize import fold
 
@@ -46,7 +46,7 @@ def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
 
 def balances(conn: sqlite3.Connection) -> list[dict]:
     return _rows(conn, f"""
-        SELECT a.name, a.type, a.subtype, a.balance_cents,
+        SELECT a.id, a.name, a.type, a.subtype, a.balance_cents,
                a.available_limit_cents, a.credit_limit_cents
           FROM accounts a WHERE {_VISIBLE} ORDER BY a.type, a.name, a.id""")
 
@@ -54,17 +54,22 @@ def balances(conn: sqlite3.Connection) -> list[dict]:
 def spending(conn: sqlite3.Connection, month: str) -> list[dict]:
     """Gasto por categoria efetiva no mes 'YYYY-MM' (por `date`), todas as contas.
 
-    Soma -amount_cents (estornos reduzem a categoria). Categorias em EXCLUDED_FROM_SPENDING
-    (comparadas via fold: sem diferenciar maiusculas/acentos/NFD, R31) e categorias com total liquido <= 0 (so estornos) ficam fora. Ordem decrescente.
+    Cartao (accounts.type = 'CREDIT'): soma -amount_cents (estornos reduzem a categoria).
+    Demais contas: so as saidas (amount_cents < 0); entradas nao abatem gasto (R39: PIX
+    recebido nao some com PIX enviado da mesma categoria). Categorias em EXCLUDED_FROM_SPENDING
+    (comparadas via fold: sem diferenciar maiusculas/acentos/NFD, R31) e categorias com total
+    liquido <= 0 (so estornos) ficam fora. Ordem decrescente.
     Transacoes PENDING contam (por desenho: sao saidas reais; reconcile/limpeza tratam a troca).
     """
     folded = sorted({fold(c) for c in EXCLUDED_FROM_SPENDING})
     marks = ",".join("?" * len(folded))
     rows = _rows(conn, f"""
-        SELECT category, -SUM(amount_cents) AS total_cents
-          FROM v_transactions
-         WHERE substr(date, 1, 7) = ? AND fold(category) NOT IN ({marks})
-         GROUP BY category""", (month, *folded))
+        SELECT v.category,
+               SUM(CASE WHEN a.type = 'CREDIT' OR v.amount_cents < 0
+                        THEN -v.amount_cents ELSE 0 END) AS total_cents
+          FROM v_transactions v JOIN accounts a ON a.id = v.account_id
+         WHERE substr(v.date, 1, 7) = ? AND fold(v.category) NOT IN ({marks})
+         GROUP BY v.category""", (month, *folded))
     out = [r for r in rows if r["total_cents"] > 0]
     out.sort(key=lambda r: (-r["total_cents"], r["category"]))
     return out
@@ -83,13 +88,15 @@ def investments_summary(conn: sqlite3.Connection) -> dict:
     """{"by_type": [{type, balance_cents, invested_cents, count}], "assets": [{name, type,
     subtype, balance_cents, invested_cents, due_date, issuer}]}.
 
-    So ativos cujo ultimo snapshot e o ultimo snapshot do seu item (R1); sumidos ficam ocultos.
+    So ativos de item ativo (R40) cujo ultimo snapshot e o ultimo snapshot do seu item (R1);
+    sumidos e de itens removidos/renovados ficam ocultos.
     invested_cents do tipo soma apenas os valores conhecidos (NULL conta como 0).
     """
     assets = _rows(conn, """
         SELECT v.name, v.type, v.subtype, v.balance_cents, v.invested_cents, v.due_date, v.issuer
           FROM investments v
-         WHERE (SELECT MAX(s.date) FROM investment_snapshots s WHERE s.investment_id = v.id)
+         WHERE EXISTS (SELECT 1 FROM items i WHERE i.id = v.item_id AND i.active = 1)
+           AND (SELECT MAX(s.date) FROM investment_snapshots s WHERE s.investment_id = v.id)
              = (SELECT MAX(s.date) FROM investment_snapshots s
                   JOIN investments w ON w.id = s.investment_id WHERE w.item_id = v.item_id)
          ORDER BY v.type, v.name, v.id""")
@@ -106,7 +113,34 @@ def investments_summary(conn: sqlite3.Connection) -> dict:
 def status(conn: sqlite3.Connection) -> list[dict]:
     return _rows(conn, """
         SELECT i.id AS item_id, i.connector_name, i.health_level, i.health_message,
-               i.checked_at,
+               i.checked_at, i.consent_expires_at, i.last_updated_at,
                (SELECT MAX(r.finished_at) FROM sync_runs r
                  WHERE r.item_id = i.id AND r.ok = 1) AS last_ok_sync
           FROM items i ORDER BY i.active DESC, i.connector_name, i.id""")
+
+
+RENEWAL_LOOKBACK_DAYS = 365
+
+
+def renewal_warnings(conn: sqlite3.Connection, today: date) -> list[dict]:
+    """Contas possivelmente duplicadas por uma renovação que trocou a chave (R41).
+
+    Uma por conta de item INATIVO com transações nos últimos 365 dias e sem conta de item
+    ATIVO com o mesmo subtipo e final: o histórico dela pode estar sendo recontado na conta nova.
+    """
+    since = (today - timedelta(days=RENEWAL_LOOKBACK_DAYS)).isoformat()
+    rows = _rows(conn, """
+        SELECT a.id AS account_id, a.item_id, a.name, a.subtype, a.number_tail
+          FROM accounts a JOIN items i ON i.id = a.item_id AND i.active = 0
+         WHERE EXISTS (SELECT 1 FROM transactions t WHERE t.account_id = a.id AND t.date >= ?)
+           AND NOT EXISTS (
+               SELECT 1 FROM accounts b JOIN items j ON j.id = b.item_id AND j.active = 1
+                WHERE b.subtype = a.subtype AND b.number_tail = a.number_tail)
+         ORDER BY a.item_id, a.id""", (since,))
+    for r in rows:
+        r["message"] = (
+            f"conta '{r['name']}' ({r['subtype']} final {r['number_tail'] or '-'}) do item"
+            f" inativo {r['item_id']} sem par em item ativo: se a conexão foi renovada, a conta"
+            " pode ter sido duplicada. Compare `fin gastos --mes` e `fin saldo --json` de antes"
+            " e depois (docs/dia-1.md#renovacao).")
+    return rows
