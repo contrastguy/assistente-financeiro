@@ -23,7 +23,8 @@ def reconcile(conn: sqlite3.Connection, account_id: int) -> int:
     primaries = conn.execute(
         "SELECT t.id, t.date, t.amount_cents FROM transactions t "
         "JOIN items i ON i.id = t.item_id "
-        "WHERE t.account_id = ? AND t.source = 'pluggy' AND i.active = 1",
+        "WHERE t.account_id = ? AND t.source = 'pluggy' AND i.active = 1 "
+        "AND t.duplicate_of IS NULL",
         (account_id,),
     ).fetchall()
     secondaries = conn.execute(

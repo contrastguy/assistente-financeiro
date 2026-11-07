@@ -103,13 +103,68 @@ def test_rematch_after_unmark_does_not_reuse_taken_primary(conn):
     _setup(conn)
     p1 = _tx(conn, "pluggy", "2026-11-05", -500, "new")
     o1 = _tx(conn, "ofx", "2026-11-05", -500)
-    reconcile(conn, 1)
     o2 = _tx(conn, "ofx", "2026-11-05", -500)
-    assert reconcile(conn, 1) == 0
+    assert reconcile(conn, 1) == 1
     assert _dup(conn, o1) == p1 and _dup(conn, o2) is None
     p2 = _tx(conn, "pluggy", "2026-11-05", -500, "new")
     assert reconcile(conn, 1) == 1
     assert _dup(conn, o2) == p2
+    # R16: marca zerada (primaria apagada) -> reconcile casa de novo
+    conn.execute("UPDATE transactions SET duplicate_of = NULL WHERE id = ?", (o1,))
+    assert reconcile(conn, 1) == 1  # p1 ficou livre
+    assert _dup(conn, o1) == p1
+
+
+def test_exactly_2_days_matches(conn):
+    _setup(conn)
+    p = _tx(conn, "pluggy", "2026-11-05", -100, "new")
+    o = _tx(conn, "ofx", "2026-11-03", -100)
+    assert reconcile(conn, 1) == 1 and _dup(conn, o) == p
+
+
+def test_equal_diff_smallest_id_wins(conn):
+    _setup(conn)
+    a = _tx(conn, "pluggy", "2026-11-04", -100, "new")
+    _tx(conn, "pluggy", "2026-11-06", -100, "new")
+    o = _tx(conn, "ofx", "2026-11-05", -100)
+    reconcile(conn, 1)
+    assert _dup(conn, o) == a
+
+
+def test_secondaries_processed_by_date_then_id(conn):
+    _setup(conn)
+    p = _tx(conn, "pluggy", "2026-11-05", -100, "new")
+    late = _tx(conn, "ofx", "2026-11-05", -100)
+    early = _tx(conn, "ofx", "2026-11-04", -100)
+    assert reconcile(conn, 1) == 1
+    assert _dup(conn, early) == p and _dup(conn, late) is None
+
+
+def test_marked_row_not_usable_as_primary_after_reactivation(conn):
+    _setup(conn)
+    y = _tx(conn, "pluggy", "2026-11-05", -300, "new")
+    x = _tx(conn, "pluggy", "2026-11-05", -300, "old")
+    assert reconcile(conn, 1) == 1 and _dup(conn, x) == y
+    conn.execute("UPDATE items SET active = 1 WHERE id = 'old'")
+    s = _tx(conn, "ofx", "2026-11-05", -300)
+    reconcile(conn, 1)
+    assert _dup(conn, s) != x
+    assert _dup(conn, x) == y
+    assert y in [r[0] for r in conn.execute("SELECT id FROM v_transactions")]
+
+
+def test_renewal_chain_leaves_only_newest_visible(conn):
+    _setup(conn)
+    conn.execute("UPDATE items SET active = 1 WHERE id = 'old'")
+    y = _tx(conn, "pluggy", "2026-11-05", -900, "old")
+    s = _tx(conn, "ofx", "2026-11-05", -900)
+    assert reconcile(conn, 1) == 1 and _dup(conn, s) == y
+    conn.execute("UPDATE items SET active = 0 WHERE id = 'old'")
+    z = _tx(conn, "pluggy", "2026-11-05", -900, "new")
+    reconcile(conn, 1)
+    assert _dup(conn, s) == y  # R26: marca antiga nao e limpa
+    assert _dup(conn, y) == z
+    assert [r[0] for r in conn.execute("SELECT id FROM v_transactions")] == [z]
 
 
 def test_other_account_ignored(conn):
