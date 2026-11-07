@@ -12,6 +12,8 @@ Decisões:
 - FITID ausente (alguns exports do Bradesco): id fallback determinístico
   "FB-" + sha1(data|centavos|descrição|ordinal)[:16], onde ordinal conta as
   ocorrências da mesma tupla (data, centavos, descrição) dentro do arquivo, na ordem.
+- FITID repetido no mesmo arquivo: 2ª+ ocorrência vira FITID#n (n=2,3..), reimport segue idempotente.
+- Mais de um STMTRS/CCSTMTRS no arquivo: ValueError (uma conta por arquivo).
 - duplicates: conta só as linhas desta importação marcadas por reconcile (não o retorno
   bruto dele, que também pode marcar linhas OFX de importações anteriores).
 """
@@ -44,13 +46,15 @@ def _decode_sgml(raw: bytes) -> bytes:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         text = raw.decode("cp1252", errors="replace")
-    text = re.sub(r"(?im)^ENCODING:.*$", "ENCODING:UTF-8", text)
-    text = re.sub(r"(?im)^CHARSET:.*$", "CHARSET:NONE", text)
+    text = re.sub(r"(?im)^ENCODING:[^\r\n]*", "ENCODING:UTF-8", text)
+    text = re.sub(r"(?im)^CHARSET:[^\r\n]*", "CHARSET:NONE", text)
     return text.encode("utf-8")
 
 
 def _parse(path: Path) -> OFXTree:
     raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
     if not raw.lstrip()[:5].lower() == b"<?xml":
         raw = _decode_sgml(raw)
     tree = OFXTree()
@@ -71,6 +75,11 @@ def _text(el, tag: str) -> str | None:
 def _transactions(path: Path):
     """Retorna (lista de (fitid|None, data, centavos, descrição), saldo_centavos|None)."""
     root = _parse(path).getroot()
+    if len(root.findall(".//STMTRS")) + len(root.findall(".//CCSTMTRS")) > 1:
+        raise ValueError(
+            f"O arquivo OFX contém mais de um extrato: {path.name}. "
+            "Exporte uma conta por arquivo."
+        )
     stmts = root.findall(".//STMTTRN")
     out = []
     for st in stmts:
@@ -99,10 +108,14 @@ def _transactions(path: Path):
 
 def _external_ids(account_id: int, txs) -> list[str]:
     seen: dict[tuple, int] = {}
+    fitid_count: dict[str, int] = {}
     ids = []
     for fitid, day, cents, desc in txs:
         if fitid:
-            ids.append(f"{account_id}:{fitid}")
+            n = fitid_count.get(fitid, 0) + 1
+            fitid_count[fitid] = n
+            # FITID repetido no mesmo arquivo: 2ª+ ocorrência ganha sufixo #n (ordem do arquivo)
+            ids.append(f"{account_id}:{fitid}" + (f"#{n}" if n > 1 else ""))
             continue
         key = (day, cents, desc)
         ordinal = seen.get(key, 0)

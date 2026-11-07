@@ -119,3 +119,48 @@ def test_header_charset_normalized(conn, tmp_path):
     assert conn.execute(
         "SELECT count(*) FROM transactions WHERE description = 'PAGTO ELETRÔNICO'"
     ).fetchone()[0] == 1
+
+
+def test_multiple_statements_rejected(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    start, end = raw.index("<STMTTRNRS>"), raw.index("</STMTTRNRS>") + len("</STMTTRNRS>")
+    f = tmp_path / "duas.ofx"
+    f.write_bytes(raw.replace(raw[start:end], raw[start:end] * 2).encode("utf-8"))
+    with pytest.raises(ValueError, match="duas.ofx"):
+        import_ofx(conn, f, new_account_name="X")
+    assert conn.execute("SELECT count(*) FROM accounts").fetchone()[0] == 0
+
+
+def test_repeated_fitid_in_file_gets_suffix(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    start, end = raw.index("<STMTTRN>"), raw.index("</BANKTRANLIST>")
+    trns = (
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20261102</DTPOSTED><TRNAMT>-20.00</TRNAMT>"
+        "<FITID>DUP1</FITID><MEMO>Um</MEMO></STMTTRN>"
+        "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20261103</DTPOSTED><TRNAMT>-30.00</TRNAMT>"
+        "<FITID>DUP1</FITID><MEMO>Dois</MEMO></STMTTRN>"
+    )
+    f = tmp_path / "rep.ofx"
+    f.write_bytes((raw[:start] + trns + raw[end:]).encode("utf-8"))
+    r = import_ofx(conn, f, new_account_name="R")
+    aid = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    assert r.inserted == 2
+    assert [x[0] for x in _rows(conn, aid)] == [f"{aid}:DUP1", f"{aid}:DUP1#2"]
+    assert import_ofx(conn, f, account_id=aid) == ImportReport(0, 2, 0)
+
+
+def test_utf8_bom_xml_imports(conn, tmp_path):
+    f = tmp_path / "bom.ofx"
+    f.write_bytes(b"\xef\xbb\xbf" + INTER.read_bytes())
+    assert import_ofx(conn, f, new_account_name="B").inserted == 3
+
+
+def test_crlf_v1_preserved_with_accents(conn, tmp_path):
+    raw = BRADESCO.read_bytes()
+    assert b"\r\n" in raw
+    f = tmp_path / "crlf.ofx"
+    f.write_bytes(raw)
+    assert import_ofx(conn, f, new_account_name="C").inserted == 3
+    assert conn.execute(
+        "SELECT count(*) FROM transactions WHERE description='COMPRA CARTÃO'"
+    ).fetchone()[0] == 1
