@@ -48,8 +48,32 @@ def test_health_consent_past():
     assert h.level == "ERRO" and "docs/dia-1.md#renovacao" in h.message
 
 
-def test_health_consent_unknown_is_ok():
-    assert evaluate_health(_item(None), TODAY).level == "OK"
+def test_health_consent_unknown_is_aviso():
+    h = evaluate_health(_item(None), TODAY)
+    assert h.level == "AVISO" and "data de validade do consentimento desconhecida" in h.message
+    assert "Inter" in h.message
+
+
+def _updated(days_ago):
+    return f"{(TODAY - timedelta(days=days_ago)).isoformat()}T12:00:00.000Z"
+
+
+def test_health_stale_last_update_is_aviso():
+    h = evaluate_health(_item(200, lastUpdatedAt=_updated(4)), TODAY)
+    assert h.level == "AVISO" and "há 4 dias" in h.message
+
+
+def test_health_last_update_3_days_is_ok():
+    assert evaluate_health(_item(200, lastUpdatedAt=_updated(3)), TODAY).level == "OK"
+    assert evaluate_health(_item(200, lastUpdatedAt=None), TODAY).level == "OK"
+
+
+def test_health_avisos_combined_and_erro_wins():
+    h = evaluate_health(_item(10, lastUpdatedAt=_updated(9)), TODAY)
+    assert h.level == "AVISO" and "10 dias" in h.message and "há 9 dias" in h.message
+    assert "docs/dia-1.md#renovacao" in h.message
+    h = evaluate_health(_item(None, lastUpdatedAt=_updated(9), status="OUTDATED"), TODAY)
+    assert h.level == "ERRO"
 
 
 def test_health_outdated_and_waiting():

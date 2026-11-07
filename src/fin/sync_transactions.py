@@ -53,10 +53,12 @@ def sync_transactions(
     item_id: str,
     today: date,
     now: str | None = None,
+    stats: dict[str, int] | None = None,
 ) -> int:
     """Grava/atualiza as transações da conta e devolve quantas linhas foram gravadas.
 
-    Transações malformadas são ignoradas com aviso (id + classe do erro).
+    Transações malformadas são ignoradas com aviso (id + classe do erro); se `stats` vier,
+    a contagem é somada em stats["transacoes_ignoradas"].
     Não faz commit: o orquestrador controla a transação.
     """
     now = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -64,7 +66,7 @@ def sync_transactions(
     txs = client.list_transactions(pluggy_account_id, date_from, date_to)
 
     seen: set[str] = set()
-    written = 0
+    written = skipped = 0
     for t in txs:
         tx_id = _tx_id(t.get("id") if isinstance(t, dict) else None)
         if tx_id is not None:
@@ -95,6 +97,7 @@ def sync_transactions(
         except (KeyError, ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as exc:
             # só id e classe: a mensagem do sqlite/valor pode trazer dados da transação
             log.warning("Transação ignorada (id=%s): %s", tx_id, type(exc).__name__)
+            skipped += 1
             continue
         written += 1
 
@@ -111,4 +114,6 @@ def sync_transactions(
             f"UPDATE transactions SET duplicate_of=NULL WHERE duplicate_of IN ({marks})", gone
         )
         conn.executemany("DELETE FROM transactions WHERE id=?", [(i,) for i in gone])
+    if stats is not None:
+        stats["transacoes_ignoradas"] = stats.get("transacoes_ignoradas", 0) + skipped
     return written

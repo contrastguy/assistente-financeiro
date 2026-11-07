@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 
 from fin.normalize import local_date, to_cents
 from fin.pluggy.client import PluggyError
+from fin.sync_accounts import resolve_key_clash
 
 log = logging.getLogger(__name__)
 
@@ -87,13 +88,19 @@ def _snapshot(conn, db_id: int, today: date, balance_cents: int) -> None:
     )
 
 
-def _sync_transactions(conn, client, pluggy_id: str, investment_id: int) -> None:
+def _count(stats: dict[str, int] | None, key: str, n: int = 1) -> None:
+    if stats is not None and n:
+        stats[key] = stats.get(key, 0) + n
+
+
+def _sync_transactions(conn, client, pluggy_id: str, investment_id: int,
+                       stats: dict[str, int] | None = None) -> None:
     try:
         txs = client.list_investment_transactions(pluggy_id) or []
     except PluggyError as exc:
         log.warning("Movimentações indisponíveis (id=%s): %s", pluggy_id, type(exc).__name__)
         return
-    rows, seen = [], set()
+    rows, seen, skipped = [], set(), 0
     for t in txs:
         tid = t.get("id") if isinstance(t, dict) else None
         if tid is not None:
@@ -105,6 +112,7 @@ def _sync_transactions(conn, client, pluggy_id: str, investment_id: int) -> None
                          t.get("quantity"), to_cents(t.get("value")), to_cents(t["amount"])))
         except _BAD as exc:
             log.warning("Movimentação ignorada (id=%s): %s", tid, type(exc).__name__)
+            skipped += 1
     # após renovação o item recebe novos ids: pareia sobras do banco por (data, tipo, valor)
     orphans = [
         r for r in conn.execute(
@@ -134,14 +142,18 @@ def _sync_transactions(conn, client, pluggy_id: str, investment_id: int) -> None
                    value_cents=excluded.value_cents, amount_cents=excluded.amount_cents""",
             row,
         )
+    _count(stats, "movimentacoes_ignoradas", skipped)
 
 
 def sync_investments(
-    conn: sqlite3.Connection, client, item: dict, today: date, now: str | None = None
+    conn: sqlite3.Connection, client, item: dict, today: date, now: str | None = None,
+    stats: dict[str, int] | None = None,
 ) -> int:
     """Grava investimentos, snapshot de hoje e movimentações; devolve quantos investimentos.
 
     Investimentos que sumiram da resposta permanecem no banco. Não faz commit.
+    Se `stats` vier, soma os ignorados em stats["investimentos_ignorados"] e
+    stats["movimentacoes_ignoradas"].
     """
     now = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
     prepared = []  # (id pluggy, valores, detalhe_ok, chave base)
@@ -153,6 +165,7 @@ def sync_investments(
             prepared.append((inv_id, v, detail_ok, _base_key(item, v) if detail_ok else None))
         except _BAD as exc:
             log.warning("Investimento ignorado (id=%s): %s", inv_id, type(exc).__name__)
+            _count(stats, "investimentos_ignorados")
 
     counts: dict[str, int] = {}
     for _, _, _, key in prepared:
@@ -168,23 +181,29 @@ def sync_investments(
             if detail_ok:
                 if counts[key] > 1:
                     key = f"{key}:{inv_id}"
+                key = resolve_key_clash(conn, "investments", "inv_key", key, item["id"],
+                                        [v["issuer"], item["id"]])
                 db_id = _upsert_investment(conn, v, key)
             else:
                 row = conn.execute("SELECT id FROM investments WHERE pluggy_investment_id=?",
                                    (inv_id,)).fetchone()
                 if row is None:
                     log.warning("Investimento ignorado sem detalhe (id=%s)", inv_id)
+                    _count(stats, "investimentos_ignorados")
                     conn.execute("RELEASE inv")
                     continue
                 db_id = row["id"]
                 _update_existing(conn, db_id, v)
             _snapshot(conn, db_id, today, v["balance_cents"])
-            _sync_transactions(conn, client, inv_id, db_id)
+            inv_stats: dict[str, int] = {}
+            _sync_transactions(conn, client, inv_id, db_id, inv_stats)
         except _BAD as exc:
             log.warning("Investimento ignorado (id=%s): %s", inv_id, type(exc).__name__)
+            _count(stats, "investimentos_ignorados")
             conn.execute("ROLLBACK TO inv")
             conn.execute("RELEASE inv")
             continue
         conn.execute("RELEASE inv")
+        _count(stats, "movimentacoes_ignoradas", inv_stats.get("movimentacoes_ignoradas", 0))
         written += 1
     return written

@@ -32,6 +32,7 @@ def test_accounts_upsert_by_key(conn, fake_client):
 
 def test_accounts_survive_item_renewal(conn, fake_client):
     ids = _sync(conn, fake_client)
+    conn.execute("update items set active=0")  # run_sync: item antigo saiu de PLUGGY_ITEM_IDS
     new_item = dict(fake_client.item, id="22222222-2222-4222-8222-222222222222")
     fake_client.item = new_item
     fake_client.accounts = [
@@ -122,3 +123,49 @@ def test_bill_due_date_midnight_utc_kept(conn, fake_client):
     fake_client.bills = [{**fake_client.bills[0], "dueDate": "2026-11-20T00:00:00.000Z"}]
     sync_bills(conn, fake_client, ids[1], fake_client.accounts[1]["id"])
     assert conn.execute("select due_date from bills").fetchone()[0] == "2026-11-20"
+
+
+ITEM_B = "22222222-2222-4222-8222-222222222222"
+
+
+def _two_items(conn, fake_client):
+    """Dois items ativos do mesmo conector (MeuPluggy), contas com mesmo subtipo e final."""
+    item_b = {**fake_client.item, "id": ITEM_B}
+    upsert_item(conn, fake_client.item, OK, NOW)
+    upsert_item(conn, item_b, OK, NOW)
+    return item_b
+
+
+def test_cross_item_key_clash_keeps_both_accounts(conn, fake_client):
+    # R44: mesmo connector.id, mesmo subtipo+final em dois items ativos -> 2 linhas
+    item_b = _two_items(conn, fake_client)
+    acc_a = {**fake_client.accounts[0], "bankData": {"transferNumber": "0001/12345-0"}}
+    acc_b = {**acc_a, "id": "acc-b", "bankData": {"transferNumber": "0237/99345-0"}}
+    card_b = {**fake_client.accounts[1], "id": "card-b"}
+    fake_client.accounts = [acc_a, fake_client.accounts[1]]
+    ids_a = sync_accounts(conn, fake_client, fake_client.item, NOW)
+    fake_client.accounts = [acc_b, card_b]
+    ids_b = sync_accounts(conn, fake_client, item_b, NOW)
+    assert len(set(ids_a) | set(ids_b)) == 4
+    keys = dict(conn.execute("select pluggy_account_id, account_key from accounts").fetchall())
+    assert keys[acc_a["id"]] == "823:CHECKING_ACCOUNT:3450"
+    assert keys["acc-b"] == "823:CHECKING_ACCOUNT:3450:0237/99345-0"  # bankData.transferNumber
+    assert keys["card-b"] == f"823:CREDIT_CARD:8670:{ITEM_B}"  # sem campo de banco: item id
+    # rodadas seguintes são estáveis (nenhuma conta nova, nenhuma troca de dono)
+    fake_client.accounts = [acc_a, fake_client.accounts[1]]
+    assert sync_accounts(conn, fake_client, fake_client.item, NOW) == ids_a
+    fake_client.accounts = [acc_b, card_b]
+    assert sync_accounts(conn, fake_client, item_b, NOW) == ids_b
+    assert conn.execute("select count(*) from accounts").fetchone()[0] == 4
+
+
+def test_key_of_inactive_item_is_taken_over(conn, fake_client):
+    # renovação: o dono antigo da chave está inativo -> a conta é reaproveitada, sem sufixo
+    ids = _sync(conn, fake_client)
+    conn.execute("update items set active=0")
+    new_item = {**fake_client.item, "id": ITEM_B}
+    upsert_item(conn, new_item, OK, NOW)
+    fake_client.accounts = [dict(a, id="n-" + a["id"]) for a in fake_client.accounts]
+    assert sync_accounts(conn, fake_client, new_item, NOW) == ids
+    assert {r[0] for r in conn.execute("select account_key from accounts")} == {
+        "823:CHECKING_ACCOUNT:3450", "823:CREDIT_CARD:8670"}

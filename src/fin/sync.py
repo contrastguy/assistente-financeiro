@@ -78,6 +78,20 @@ def _record_error(conn: sqlite3.Connection, item_id: str, item: dict | None, err
     return msg
 
 
+_SKIP_LABELS = (  # chave de stats -> (singular, plural)
+    ("transacoes_ignoradas", "transação ignorada", "transações ignoradas"),
+    ("investimentos_ignorados", "investimento ignorado", "investimentos ignorados"),
+    ("movimentacoes_ignoradas", "movimentação de investimento ignorada",
+     "movimentações de investimento ignoradas"),
+)
+
+
+def _skips_text(stats: dict[str, int]) -> str:
+    parts = [f"{stats[k]} {one if stats[k] == 1 else many}"
+             for k, one, many in _SKIP_LABELS if stats.get(k)]
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def _collect(conn: sqlite3.Connection, client, item: dict, today: date, now: str) -> str:
     ids = sync_accounts(conn, client, item, now)
     accounts = [
@@ -88,11 +102,12 @@ def _collect(conn: sqlite3.Connection, client, item: dict, today: date, now: str
     accounts = [a for a in accounts if a[1] is not None]
     bills = sum(sync_bills(conn, client, acc_id, pid)
                 for acc_id, pid, typ in accounts if typ == "CREDIT")  # R2
-    txs = sum(sync_transactions(conn, client, acc_id, pid, item["id"], today, now)
+    stats: dict[str, int] = {}
+    txs = sum(sync_transactions(conn, client, acc_id, pid, item["id"], today, now, stats=stats)
               for acc_id, pid, _ in accounts)
-    invs = sync_investments(conn, client, item, today, now)
+    invs = sync_investments(conn, client, item, today, now, stats=stats)
     return (f"{len(ids)} contas, {bills} faturas, {txs} transações, "
-            f"{invs} investimentos.")
+            f"{invs} investimentos{_skips_text(stats)}.")
 
 
 def _sync_item(conn: sqlite3.Connection, client, item_id: str, n: int, today: date,

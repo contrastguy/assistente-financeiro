@@ -184,3 +184,37 @@ def test_malformed_investment_tx_skipped(conn, fake_client, caplog):
         _sync(conn, fake_client)
     assert conn.execute("select count(*) from investment_transactions").fetchone()[0] == 2
     assert "KeyError" in caplog.text
+
+
+def test_cross_item_inv_key_clash_keeps_both(conn, fake_client):
+    # R44: dois items ativos do mesmo conector com o mesmo isin+vencimento -> 2 linhas
+    from fin.health import Health
+    from fin.sync_accounts import upsert_item
+    item_b = {**fake_client.item, "id": "22222222-2222-4222-8222-222222222222"}
+    upsert_item(conn, fake_client.item, Health("OK", "ok"), NOW)
+    upsert_item(conn, item_b, Health("OK", "ok"), NOW)
+    _sync(conn, fake_client)
+    fake_client.investments = [{**fake_client.investments[0], "id": "b-1"},
+                               {**fake_client.investments[1], "id": "b-2"}]
+    fake_client.investment_detail["b-1"] = {**fake_client.investment_detail[ID1], "id": "b-1",
+                                            "issuer": "Outro Banco S.A."}
+    fake_client.investment_detail["b-2"] = {**fake_client.investment_detail[ID2], "id": "b-2"}
+    assert _sync(conn, fake_client, item=item_b) == 2
+    _sync(conn, fake_client, item=item_b)  # estável
+    keys = {r[0] for r in conn.execute("select inv_key from investments")}
+    assert keys == {
+        "823:BRXXXXCDB001:2027-06-30", "823:LCI Sem Codigo:2028-01-15",
+        "823:BRXXXXCDB001:2027-06-30:outro banco s.a.",  # issuer
+        f"823:LCI Sem Codigo:2028-01-15:{item_b['id']}",  # issuer nulo: item id
+    }
+
+
+def test_skip_counts_exposed_in_stats(conn, fake_client):
+    fake_client.investments.append({"id": "bad", "name": "Sem balance", "type": "X"})
+    fake_client.investment_detail["bad"] = {"id": "bad", "name": "Sem balance", "type": "X"}
+    fake_client.investment_detail[ID2] = PluggyError("x")  # novo sem detalhe (R22)
+    fake_client.investment_transactions = {
+        ID1: [{"id": "t-bad", "amount": 1}] + fake_client.investment_transactions}
+    stats = {}
+    assert sync_investments(conn, fake_client, fake_client.item, TODAY, NOW, stats=stats) == 1
+    assert stats == {"investimentos_ignorados": 2, "movimentacoes_ignoradas": 1}

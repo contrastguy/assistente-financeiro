@@ -265,3 +265,13 @@ def test_midnight_utc_date_kept(conn, fake_client):
     fake_client.transactions = [t]
     _sync(conn, fake_client, acc)
     assert conn.execute("select date from transactions").fetchone()[0] == "2026-10-15"
+
+
+def test_skip_count_exposed_in_stats(conn, fake_client):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions = [_tx(None), _tx("x", ttype="WEIRD"), _tx("ok")]
+    stats = {}
+    assert sync_transactions(conn, fake_client, acc[0], acc[1], "i", TODAY, NOW, stats=stats) == 1
+    assert stats == {"transacoes_ignoradas": 2}
+    sync_transactions(conn, fake_client, acc[0], acc[1], "i", TODAY, NOW, stats=stats)
+    assert stats == {"transacoes_ignoradas": 4}  # acumula entre contas

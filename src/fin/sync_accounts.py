@@ -34,11 +34,36 @@ def _account_keys(connector_id: int, accounts: list[dict]) -> list[str]:
     return keys
 
 
+def resolve_key_clash(conn: sqlite3.Connection, table: str, key_col: str, key: str,
+                      item_id: str, suffixes: list) -> str:
+    """Desempata chave igual entre items ATIVOS diferentes (R44: MeuPluggy, connector.id igual).
+
+    Se a chave pertence a outro item ativo (ativo = configurado nesta rodada), tenta
+    `key:fold(sufixo)` na ordem dada (campo do banco, depois o item id). Chave de item inativo
+    (renovação) ou sem dono é reaproveitada como está.
+    """
+    candidate = key
+    for suffix in [None, *(s for s in suffixes if s)]:
+        if suffix is not None:
+            candidate = f"{key}:{fold(str(suffix))}"
+        row = conn.execute(
+            f"SELECT t.item_id, i.active FROM {table} t LEFT JOIN items i ON i.id = t.item_id"
+            f" WHERE t.{key_col} = ?", (candidate,)).fetchone()
+        if row is None or row[0] == item_id or not row[1]:
+            return candidate
+    return candidate
+
+
 def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> list[int]:
     connector_id = item["connector"]["id"]
     ids: list[int] = []
     accounts = client.list_accounts(item["id"])
     for acc, key in zip(accounts, _account_keys(connector_id, accounts)):
+        # a conta da Pluggy não traz nome da instituição: bankData.transferNumber (agência/
+        # conta completa) quando existe, senão o item id
+        bank = (acc.get("bankData") or {}).get("transferNumber")
+        key = resolve_key_clash(conn, "accounts", "account_key", key, item["id"],
+                                [bank, item["id"]])
         tail = number_tail(acc.get("number"))
         conn.execute(
             "UPDATE accounts SET pluggy_account_id = NULL WHERE pluggy_account_id = ? AND account_key <> ?",

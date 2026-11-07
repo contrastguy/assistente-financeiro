@@ -215,3 +215,22 @@ def test_commits_when_caller_already_in_transaction(conn, fake_client, tmp_path)
     run_sync(conn, fake_client, [A], TODAY, NOW)
     assert not conn.in_transaction
     assert _count(connect(tmp_path / "fin.db"), "select count(*) from accounts") == 2
+
+
+def test_skipped_counts_in_item_message(conn, fake_client):
+    fake_client.transactions = fake_client.transactions + [
+        {"id": "bad-1", "type": "DEBIT", "date": "2026-11-01T12:00:00.000Z"},
+    ]
+    fake_client.investments = fake_client.investments + [{"id": "bad-inv", "name": "x"}]
+    fake_client.investment_detail["bad-inv"] = {"id": "bad-inv", "name": "x"}
+    [res] = run_sync(conn, fake_client, [A], TODAY, NOW)
+    assert res.ok is True
+    # 2 contas, a lista do FakeClient vale para ambas -> a ruim aparece 2x
+    assert "(2 transações ignoradas, 1 investimento ignorado)" in res.message
+    run = conn.execute("select message from sync_runs").fetchone()[0]
+    assert "2 transações ignoradas" in run
+
+
+def test_no_skips_no_suffix(conn, fake_client):
+    [res] = run_sync(conn, fake_client, [A], TODAY, NOW)
+    assert "ignorad" not in res.message
