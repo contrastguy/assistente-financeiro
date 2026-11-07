@@ -1,0 +1,44 @@
+# Executado pela tarefa agendada fin-sync: roda `uv run fin sync` com log diario.
+# Nao recebe nem grava segredos; o .env e lido pelo proprio fin em tempo de execucao.
+$ErrorActionPreference = 'Stop'
+$env:PYTHONUTF8 = '1'
+# Decodifica a saida do fin (UTF-8) corretamente ao capturar o pipe.
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$logDir = Join-Path $root 'data\logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$log = Join-Path $logDir ("sync-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+
+# Guarda apenas os logs dos ultimos 30 dias.
+Get-ChildItem -Path $logDir -Filter 'sync-*.log' -File |
+    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } |
+    Remove-Item -Force
+
+function Write-Log([string]$msg) {
+    Add-Content -Path $log -Value $msg -Encoding utf8
+}
+
+# Resolve o uv: PATH primeiro, depois o caminho do WinGet.
+$uv = $null
+$cmd = Get-Command uv -ErrorAction SilentlyContinue
+if ($cmd) { $uv = $cmd.Source }
+if (-not $uv) {
+    $glob = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\astral-sh.uv_*\uv.exe'
+    $found = Get-ChildItem -Path $glob -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $uv = $found.FullName }
+}
+if (-not $uv) {
+    Write-Log ("[{0}] ERRO: uv nao encontrado. Instale com: winget install astral-sh.uv" -f (Get-Date -Format 's'))
+    exit 1
+}
+
+Write-Log ("[{0}] fin sync iniciado" -f (Get-Date -Format 's'))
+# Redireciona stdout+stderr do processo filho; erros nativos nao viram excecao do PowerShell.
+$ErrorActionPreference = 'Continue'
+& $uv run fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+$code = $LASTEXITCODE
+Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $code)
+exit $code
