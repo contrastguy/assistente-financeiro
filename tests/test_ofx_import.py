@@ -164,3 +164,13 @@ def test_crlf_v1_preserved_with_accents(conn, tmp_path):
     assert conn.execute(
         "SELECT count(*) FROM transactions WHERE description='COMPRA CARTÃO'"
     ).fetchone()[0] == 1
+
+
+def test_new_account_without_ledger_balance_is_null(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    start = raw.index("<LEDGERBAL>")
+    end = raw.index("</LEDGERBAL>") + len("</LEDGERBAL>")
+    f = tmp_path / "semsaldo.ofx"
+    f.write_bytes((raw[:start] + raw[end:]).encode("utf-8"))
+    import_ofx(conn, f, new_account_name="S")
+    assert conn.execute("SELECT balance_cents FROM accounts").fetchone()[0] is None  # não 0

@@ -169,3 +169,13 @@ def test_key_of_inactive_item_is_taken_over(conn, fake_client):
     assert sync_accounts(conn, fake_client, new_item, NOW) == ids
     assert {r[0] for r in conn.execute("select account_key from accounts")} == {
         "823:CHECKING_ACCOUNT:3450", "823:CREDIT_CARD:8670"}
+
+
+def test_null_balance_and_bill_total_stored_as_null(conn, fake_client):
+    fake_client.accounts[0]["balance"] = None
+    ids = _sync(conn, fake_client)
+    assert conn.execute("select balance_cents from accounts where id=?",
+                        (ids[0],)).fetchone()[0] is None
+    fake_client.bills = [{**fake_client.bills[0], "totalAmount": None}]
+    sync_bills(conn, fake_client, ids[1], fake_client.accounts[1]["id"])
+    assert conn.execute("select total_cents from bills").fetchone()[0] is None

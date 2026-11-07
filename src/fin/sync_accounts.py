@@ -83,7 +83,7 @@ def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> lis
                    updated_at=excluded.updated_at
                RETURNING id""",
             (key, acc["id"], item["id"], acc["type"], acc["subtype"], acc.get("name") or "",
-             tail, to_cents(acc.get("balance")) or 0, to_cents(credit.get("creditLimit")),
+             tail, to_cents(acc.get("balance")), to_cents(credit.get("creditLimit")),
              to_cents(credit.get("availableCreditLimit")), now),
         ).fetchone()
         ids.append(row[0])
@@ -100,6 +100,6 @@ def sync_bills(conn: sqlite3.Connection, client, account_id: int, pluggy_account
                    due_date=excluded.due_date, total_cents=excluded.total_cents,
                    minimum_cents=excluded.minimum_cents""",
             (bill["id"], account_id, local_date(bill["dueDate"]),
-             to_cents(bill.get("totalAmount")) or 0, to_cents(bill.get("minimumPaymentAmount"))),
+             to_cents(bill.get("totalAmount")), to_cents(bill.get("minimumPaymentAmount"))),
         )
     return len(bills)

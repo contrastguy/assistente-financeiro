@@ -149,7 +149,7 @@ def import_ofx(
             account_id = conn.execute(
                 "INSERT INTO accounts (account_key,type,subtype,name,number_tail,balance_cents,updated_at)"
                 " VALUES (?,?,?,?,?,?,?)",
-                (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", balance or 0, now),
+                (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", balance, now),
             ).lastrowid
 
     inserted = skipped = 0

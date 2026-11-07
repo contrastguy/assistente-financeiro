@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     subtype TEXT NOT NULL,
     name TEXT NOT NULL,
     number_tail TEXT NOT NULL,
-    balance_cents INT NOT NULL,
+    balance_cents INT,  -- NULL = Pluggy não informou (não é zero)
     credit_limit_cents INT,
     available_limit_cents INT,
     updated_at TEXT NOT NULL
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS bills (
     pluggy_bill_id TEXT PRIMARY KEY,
     account_id INT NOT NULL REFERENCES accounts(id),
     due_date TEXT NOT NULL,
-    total_cents INT NOT NULL,
+    total_cents INT,  -- NULL = Pluggy não informou (não é zero)
     minimum_cents INT
 ) STRICT;
 

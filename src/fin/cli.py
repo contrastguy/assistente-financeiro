@@ -57,15 +57,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def format_brl(cents: int) -> str:
-    """Centavos em formato BR: 123456 -> 'R$ 1.234,56'; negativo -> '-R$ 1.234,56'."""
+def format_brl(cents: int | None) -> str:
+    """Centavos em formato BR: 123456 -> 'R$ 1.234,56'; negativo -> '-R$ 1.234,56'.
+
+    None (valor que a Pluggy não informou) -> '-'.
+    """
+    if cents is None:
+        return "-"
     sign = "-" if cents < 0 else ""
     reais, cent = divmod(abs(cents), 100)
     return f"{sign}R$ {reais:,}".replace(",", ".") + f",{cent:02d}"
-
-
-def _money(cents: int | None) -> str:
-    return "-" if cents is None else format_brl(cents)
 
 
 def _br_date(iso: str | None) -> str:
@@ -180,10 +181,10 @@ def saldo(json_out: JsonOpt = False) -> None:
     if not rows:
         typer.echo("Nenhuma conta.")
     for r in rows:  # ID: usar em `fin import-ofx --conta ID`
-        line = f"{r['id']:>4}  {r['name']:<28} {r['type']}/{r['subtype']:<18} {_money(r['balance_cents']):>16}"
+        line = f"{r['id']:>4}  {r['name']:<28} {r['type']}/{r['subtype']:<18} {format_brl(r['balance_cents']):>16}"
         if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
-            line += (f"  limite disponível {_money(r['available_limit_cents'])}"
-                     f" de {_money(r['credit_limit_cents'])}")
+            line += (f"  limite disponível {format_brl(r['available_limit_cents'])}"
+                     f" de {format_brl(r['credit_limit_cents'])}")
         typer.echo(line)
 
 
@@ -203,8 +204,8 @@ def gastos(
         return _print_json(rows)
     typer.echo(f"Gastos de {month[5:]}/{month[:4]}:")
     for r in rows:
-        typer.echo(f"  {r['category']:<32} {_money(r['total_cents']):>16}")
-    typer.echo(f"  {'Total':<32} {_money(sum(r['total_cents'] for r in rows)):>16}")
+        typer.echo(f"  {r['category']:<32} {format_brl(r['total_cents']):>16}")
+    typer.echo(f"  {'Total':<32} {format_brl(sum(r['total_cents'] for r in rows)):>16}")
 
 
 @app.command()
@@ -218,7 +219,7 @@ def faturas(json_out: JsonOpt = False) -> None:
         typer.echo("Nenhuma fatura a vencer.")
     for r in rows:
         typer.echo(f"{_br_date(r['due_date'])}  {r['account_name']:<28} "
-                   f"{_money(r['total_cents']):>16}  mínimo {_money(r['minimum_cents'])}")
+                   f"{format_brl(r['total_cents']):>16}  mínimo {format_brl(r['minimum_cents'])}")
 
 
 @app.command()
@@ -233,13 +234,13 @@ def investimentos(json_out: JsonOpt = False) -> None:
         return
     typer.echo("Por tipo:")
     for t in data["by_type"]:
-        typer.echo(f"  {t['type']:<20} {_money(t['balance_cents']):>16}"
-                   f"  aplicado {_money(t['invested_cents'])}  ({t['count']} ativos)")
+        typer.echo(f"  {t['type']:<20} {format_brl(t['balance_cents']):>16}"
+                   f"  aplicado {format_brl(t['invested_cents'])}  ({t['count']} ativos)")
     typer.echo("Ativos:")
     for a in data["assets"]:
         kind = a["type"] + (f"/{a['subtype']}" if a["subtype"] else "")
         due = f"  vence {_br_date(a['due_date'])}" if a["due_date"] else ""
-        typer.echo(f"  {a['name']:<32} {kind:<24} {_money(a['balance_cents']):>16}{due}")
+        typer.echo(f"  {a['name']:<32} {kind:<24} {format_brl(a['balance_cents']):>16}{due}")
 
 
 @app.command("import-ofx")

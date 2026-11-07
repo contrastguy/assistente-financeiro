@@ -69,6 +69,25 @@ def test_format_brl(cents, text):
     assert format_brl(cents) == text
 
 
+def test_format_brl_none():
+    assert format_brl(None) == "-"
+
+
+def test_cli_null_balance_and_bill_total_print_dash(cli_runner, db_path, use_fake):
+    use_fake.accounts[0]["balance"] = None
+    use_fake.bills = [{**use_fake.bills[0], "totalAmount": None}]
+    cli_runner.invoke(app, ["sync"])
+    res = cli_runner.invoke(app, ["saldo"])
+    assert res.exit_code == 0
+    line = next(l for l in res.stdout.splitlines() if "Conta Corrente" in l)
+    assert line.rstrip().endswith(" -") and "R$ 0,00" not in line
+    rows = {r["name"]: r for r in json.loads(cli_runner.invoke(app, ["saldo", "--json"]).stdout)}
+    assert rows["Conta Corrente"]["balance_cents"] is None
+    res = cli_runner.invoke(app, ["faturas"])
+    assert res.exit_code == 0 and "20/11/2026" in res.stdout
+    assert json.loads(cli_runner.invoke(app, ["faturas", "--json"]).stdout)[0]["total_cents"] is None
+
+
 def test_cli_sync_ok_exit_0_and_commits(cli_runner, db_path, use_fake):
     res = cli_runner.invoke(app, ["sync"])
     assert res.exit_code == 0, res.output
