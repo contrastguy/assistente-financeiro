@@ -59,24 +59,27 @@ def test_inv_key_fallback_name(conn, fake_client):
     key = conn.execute(
         "select inv_key from investments where pluggy_investment_id=?", (ID2,)).fetchone()[0]
     assert key == "823:LCI Sem Codigo:2028-01-15"
-    # sem detalhe (falha): chave usa name e due_date vazio
-    fake_client.investment_detail[ID2] = PluggyError("boom")
-    conn.execute("delete from investment_transactions")
-    conn.execute("delete from investment_snapshots")
-    conn.execute("delete from investments")
+
+
+def test_detail_failure_existing_row_updated(conn, fake_client, caplog):
     _sync(conn, fake_client)
-    assert conn.execute(
-        "select inv_key from investments where pluggy_investment_id=?", (ID2,)
-    ).fetchone()[0] == "823:LCI Sem Codigo:"
-
-
-def test_get_investment_failure_keeps_other(conn, fake_client, caplog):
+    fake_client.investments[0] = {**fake_client.investments[0], "balance": 5200}
     fake_client.investment_detail[ID1] = PluggyError("segredo 123")
     with caplog.at_level(logging.WARNING):
         assert _sync(conn, fake_client) == 2
     assert "segredo" not in caplog.text and "CDB Exemplo" not in caplog.text
-    keys = {r[0] for r in conn.execute("select inv_key from investments")}
-    assert "823:CDB Exemplo 2027:" in keys
+    rows = conn.execute("select inv_key, balance_cents from investments order by inv_key")
+    assert [(r[0], r[1]) for r in rows.fetchall()] == [
+        ("823:BRXXXXCDB001:2027-06-30", 520000), ("823:LCI Sem Codigo:2028-01-15", 150075)]
+    assert [s["balance_cents"] for s in _snaps(conn)] == [520000, 150075]
+
+
+def test_detail_failure_new_investment_skipped(conn, fake_client, caplog):
+    fake_client.investment_detail[ID1] = PluggyError("x")
+    with caplog.at_level(logging.WARNING):
+        assert _sync(conn, fake_client) == 1
+    assert conn.execute("select count(*) from investments").fetchone()[0] == 1
+    assert "CDB Exemplo" not in caplog.text
 
 
 def test_malformed_investment_skipped(conn, fake_client, caplog):
@@ -84,7 +87,72 @@ def test_malformed_investment_skipped(conn, fake_client, caplog):
     fake_client.investment_detail["bad"] = {"id": "bad", "name": "Sem balance", "type": "X"}
     with caplog.at_level(logging.WARNING):
         assert _sync(conn, fake_client) == 2
-    assert "Sem balance" not in caplog.text and "KeyError" in caplog.text
+    assert "Sem balance" not in caplog.text and "ValueError" in caplog.text
+
+
+def test_same_key_lots_stay_separate(conn, fake_client):
+    lot2 = {**fake_client.investments[0], "id": "lot-2", "balance": 700}
+    fake_client.investments = [fake_client.investments[0], lot2]
+    fake_client.investment_detail["lot-2"] = {
+        **fake_client.investment_detail[ID1], "id": "lot-2", "balance": 700}
+    assert _sync(conn, fake_client) == 2
+    rows = conn.execute("select balance_cents from investments order by balance_cents")
+    assert [r[0] for r in rows.fetchall()] == [70000, 500000]
+    assert len(_snaps(conn)) == 2
+    keys = {r[0] for r in conn.execute("select inv_key from investments")}
+    assert keys == {f"823:BRXXXXCDB001:2027-06-30:{ID1}", "823:BRXXXXCDB001:2027-06-30:lot-2"}
+
+
+def test_renewal_with_new_pluggy_ids(conn, fake_client):
+    _sync(conn, fake_client)
+    before = {r[0]: r[1] for r in conn.execute("select inv_key, id from investments")}
+    new1 = "iiiiiiii-0000-4000-8000-0000000000aa"
+    fake_client.investments[0] = {**fake_client.investments[0], "id": new1}
+    fake_client.investment_detail[new1] = {**fake_client.investment_detail[ID1], "id": new1}
+    _sync(conn, fake_client)
+    after = {r[0]: r[1] for r in conn.execute("select inv_key, id from investments")}
+    assert before == after
+    assert conn.execute(
+        "select pluggy_investment_id from investments where inv_key like '%CDB001%'"
+    ).fetchone()[0] == new1
+
+
+def test_null_balance_skipped_others_kept(conn, fake_client):
+    fake_client.investments[0] = {**fake_client.investments[0], "balance": None}
+    fake_client.investment_detail[ID1] = {**fake_client.investment_detail[ID1], "balance": None}
+    assert _sync(conn, fake_client) == 1
+    assert conn.execute("select count(*) from investments").fetchone()[0] == 1
+
+
+def test_detail_none_does_not_override_list(conn, fake_client):
+    fake_client.investment_detail[ID1] = {**fake_client.investment_detail[ID1], "balance": None}
+    _sync(conn, fake_client)
+    assert conn.execute("select balance_cents from investments where pluggy_investment_id=?",
+                        (ID1,)).fetchone()[0] == 500000
+
+
+def test_tx_none_tolerated(conn, fake_client):
+    fake_client.investment_transactions = {ID1: None}
+    assert _sync(conn, fake_client) == 2
+
+
+def test_tx_renewal_new_ids_no_duplicates(conn, fake_client):
+    txs = fake_client.investment_transactions
+    fake_client.investment_transactions = {ID1: txs}
+    _sync(conn, fake_client)
+    fake_client.investment_transactions = {ID1: [{**t, "id": t["id"] + "-n"} for t in txs]}
+    _sync(conn, fake_client)
+    ids = [r[0] for r in conn.execute("select pluggy_tx_id from investment_transactions")]
+    assert sorted(ids) == sorted(t["id"] + "-n" for t in txs)
+
+
+def test_identical_movements_both_kept(conn, fake_client):
+    t = fake_client.investment_transactions[0]
+    twin = {**t, "id": t["id"] + "-b"}
+    fake_client.investment_transactions = {ID1: [t, twin]}
+    _sync(conn, fake_client)
+    _sync(conn, fake_client)
+    assert conn.execute("select count(*) from investment_transactions").fetchone()[0] == 2
 
 
 def test_vanished_investment_kept(conn, fake_client):
