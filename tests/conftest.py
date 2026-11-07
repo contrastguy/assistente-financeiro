@@ -29,7 +29,13 @@ class FakeClient:
         self.transactions = _results(load_fixture("transactions.json"))
         self.investments = _results(load_fixture("investments.json"))
         self.investment_transactions = _results(load_fixture("investment_transactions.json"))
-        self.investment_detail = load_fixture("investment_detail.json")
+        # dict id -> detalhe; atribuir um detalhe único (com "id") também funciona
+        self.investment_detail = {
+            d["id"]: d
+            for d in (load_fixture("investment_detail.json"),
+                      load_fixture("investment_detail_no_isin.json"))
+        }
+        self.investment_detail_calls = []
         self.transaction_calls = []  # (account_id, date_from, date_to) por chamada
         self.transactions_sequence = []  # se preenchida, cada chamada consome o primeiro item
 
@@ -52,10 +58,19 @@ class FakeClient:
         return self.investments
 
     def list_investment_transactions(self, investment_id):
+        if isinstance(self.investment_transactions, dict):  # id do investimento -> lista
+            return self.investment_transactions.get(investment_id, [])
         return self.investment_transactions
 
     def get_investment(self, investment_id):
-        return self.investment_detail
+        self.investment_detail_calls.append(investment_id)
+        detail = self.investment_detail
+        if isinstance(detail, dict) and "id" in detail:
+            return detail
+        result = detail[investment_id]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 @pytest.fixture
