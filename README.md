@@ -34,16 +34,21 @@ Todos aceitam `--json`.
 | Comando | O que faz |
 |---|---|
 | `fin sync` | coleta dados da Pluggy (sai com código 1 se algum item falhar) |
-| `fin status` | saúde de cada item e validade do consentimento |
-| `fin saldo` | saldos das contas |
+| `fin status` | saúde de cada item, validade do consentimento, última atualização no banco e avisos de renovação |
+| `fin saldo` | saldos das contas, com o ID interno de cada uma (usado em `import-ofx --conta`) |
 | `fin gastos [--mes AAAA-MM]` | gastos por categoria no mês |
 | `fin faturas` | faturas do cartão |
 | `fin investimentos` | posição em investimentos |
-| `fin import-ofx ARQUIVO (--conta ID \| --nova-conta NOME)` | importa extrato OFX |
+| `fin import-ofx ARQUIVO (--conta ID \| --nova-conta NOME)` | importa extrato OFX (veja abaixo) |
 | `fin regra add PADRAO CATEGORIA` | cria regra de categoria (vale também para o passado) |
 | `fin regra list` | lista as regras |
 
-Use `uv run fin ...` se o ambiente não estiver ativado.
+Use `uv run fin ...` se o ambiente não estiver ativado. Valor que a Pluggy não informou (saldo, total de fatura) aparece como `-`.
+
+### Import OFX
+
+- Banco que **já está na Pluggy**: `fin import-ofx ARQUIVO --conta ID`, com o ID da primeira coluna de `fin saldo` (ou `id` em `fin saldo --json`). A reconciliação descarta o que a Pluggy já trouxe.
+- `--nova-conta NOME` **só** para contas fora da Pluggy; para um banco já conectado ela cria uma conta paralela e duplica os gastos.
 
 ## Coleta agendada
 

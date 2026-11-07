@@ -57,7 +57,9 @@ uv run fin investimentos
 uv run fin gastos
 ```
 
-`fin sync` sai com código 1 se algum item falhar; `fin status` mostra qual (OK/AVISO/ERRO) e a mensagem.
+`fin sync` sai com código 1 se algum item falhar; `fin status` mostra qual (OK/AVISO/ERRO) e a mensagem. Se a mensagem do `fin sync` terminar com "(N transações ignoradas ...)", algum registro veio malformado da Pluggy: o log (`data\logs\`) traz os ids.
+
+Anote o conector de cada item, como `fin status` mostra (`Inter (conector 823, item ...)`): `connector.id` e `connector.name`. Pelo MeuPluggy os dois bancos podem vir com o **mesmo** `connector.id`; o coletor desempata contas e investimentos de mesmo final/ativo entre items ativos, mas é bom saber disso ao ler as chaves (`conector:subtipo:final`).
 
 ## 6. Checklist de validação
 
@@ -68,7 +70,9 @@ Anote ✔/✘ por banco.
 | Contas, cartão, fatura e parcelas presentes | | |
 | Investimentos por tipo (Inter: CDB/LCI/LCA, Tesouro, fundos, ações/FII/ETF; Bradesco: CDB/LCI/LCA, fundos) | | |
 | Movimentações de investimento completas | | |
-| `consentExpiresAt` preenchido (`fin status`) | | |
+| `consentExpiresAt` preenchido (`fin status`: "Consentimento até DD/MM/AAAA") | | |
+| Saldo e limite batem com o app do banco (`fin saldo`; a unidade de `balance`/`creditLimit` não é confirmada na doc) | | |
+| Datas batem: comparar 2–3 datas de transações com o app do banco | | |
 | Transação com status PENDING aparece | | |
 | Categorias de pagamento de fatura e de transferência própria batem com `EXCLUDED_FROM_SPENDING` | | |
 
@@ -78,29 +82,53 @@ Pontos não confirmados na documentação, para validar aqui:
 - **Parcelas de cartão** (`creditCardMetadata`) vêm preenchidas na v2?
 - **Status PENDING** aparece em alguma transação?
 - **Categorias da Pluggy** para pagamento de fatura e transferência entre contas próprias batem com `EXCLUDED_FROM_SPENDING` (`src/fin/queries.py`: "Credit card payment", "Same person transfer", "Same person transfer - Cash/PIX/TED", "Investments"...)? Como conferir:
-  1. `uv run fin gastos --json --mes AAAA-MM` e procure essas categorias na saída. **Elas não devem aparecer**: se aparecerem (por exemplo "Transferência própria" em português), o nome da Pluggy diverge e o gasto está inflado.
+  1. `uv run fin gastos --json --mes AAAA-MM` e procure essas categorias na saída. **Elas não devem aparecer.** Procure também categorias de transferência que não estão na lista: por exemplo um PIX da sua conta do Bradesco para a sua conta do Inter vindo como "Transfer - PIX" (e não "Same person transfer - PIX") conta como gasto e infla o mês.
   2. Para ver as categorias que a Pluggy realmente usou, inclusive as excluídas:
 
      ```powershell
      uv run python -c "import sqlite3; c=sqlite3.connect('data/fin.db'); [print(r) for r in c.execute('select pluggy_category, count(*) from transactions group by 1 order by 2 desc')]"
      ```
 
-  3. Divergência: ajuste `EXCLUDED_FROM_SPENDING` ou crie uma regra com `fin regra add PADRAO CATEGORIA`.
+  3. Divergência: se só algumas transações são suas (PIX para você mesmo, aplicação), crie uma regra que as leve para uma categoria excluída, por exemplo `uv run fin regra add "PIX MATHEUS" "Transferência própria"` (vale também para o passado). Se a categoria inteira da Pluggy for sempre transferência própria ou pagamento de fatura, registre aqui e no spec para incluí-la em `EXCLUDED_FROM_SPENDING`.
 
 ## 7. Antes do fim do trial
 
 Testar se dá para refazer **Connect Account** de um item depois que o trial acabar (ou ao menos se o dashboard ainda deixa mexer nos conectores). Se não der, a renovação anual exigirá nova Development Application ou outro caminho. Registre o resultado aqui e no spec (seção 11).
 
-## 8. Renovação anual {#renovacao}
+<a id="renovacao"></a>
 
-Marque no calendário 11 meses após a conexão. `fin status` mostra `consentExpiresAt`.
+## 8. Renovação anual
 
-1. Reautorizar o consentimento no app do banco e em meu.pluggy.ai.
-2. Refazer o **Connect Account** no app Demo do dashboard.
-3. Trocar o Item ID antigo pelo novo em `PLUGGY_ITEM_IDS` no `.env`.
-4. Rodar `uv run fin sync` e conferir que `fin saldo` **não duplicou** contas (as chaves estáveis `conector:subtipo:final-da-conta` devem reaproveitar as existentes).
+Marque no calendário 11 meses após a conexão. `fin status` mostra a validade do consentimento ("Consentimento até DD/MM/AAAA") e avisa (AVISO) a partir de 30 dias antes.
 
-## 9. Agendamento
+1. **Antes**, anote os números de referência:
+
+   ```powershell
+   uv run fin gastos --mes AAAA-MM   # mês anterior completo
+   uv run fin saldo --json           # conte as contas
+   ```
+
+2. Reautorizar o consentimento no app do banco e em meu.pluggy.ai.
+3. Refazer o **Connect Account** no app Demo do dashboard.
+4. Trocar o Item ID antigo pelo novo em `PLUGGY_ITEM_IDS` no `.env` (substituir, não acrescentar: os dois ativos ao mesmo tempo duplicam as contas).
+5. Rodar `uv run fin sync` e repetir os comandos do passo 1. **O total do mês anterior e o número de contas devem ser iguais aos de antes.** As chaves estáveis `conector:subtipo:final-da-conta` reaproveitam as contas existentes; se o banco reemitiu o cartão (final novo) ou o conector mudou, a conta vira outra e o histórico de 365 dias é coletado de novo nela.
+6. `uv run fin status`: uma linha `AVISO conta '...' do item inativo ... sem par em item ativo` indica esse caso (conta do item antigo, com transações no último ano, sem conta de mesmo subtipo e final no item novo). Se os números do passo 5 divergiram, anote e trate antes de confiar em `fin gastos`.
+
+## 9. Import OFX (exceção)
+
+Só quando a conexão Pluggy quebra e você precisa dos lançamentos de um período.
+
+- Banco **já conectado pela Pluggy**: importe na conta existente, pelo ID que `fin saldo` mostra na primeira coluna (ou o campo `id` de `fin saldo --json`):
+
+  ```powershell
+  uv run fin saldo
+  uv run fin import-ofx extrato.ofx --conta 3
+  ```
+
+  Assim a reconciliação marca como duplicata o que a Pluggy já trouxe (mesmo valor, data com até 2 dias de diferença).
+- `--nova-conta NOME` só para contas **fora** da Pluggy. Usar `--nova-conta` para um banco que já está na Pluggy cria uma segunda conta e conta tudo em dobro.
+
+## 10. Agendamento
 
 ```powershell
 pwsh scripts\register-tasks.ps1

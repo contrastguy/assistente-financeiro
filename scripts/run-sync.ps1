@@ -15,7 +15,7 @@ $log = Join-Path $logDir ("sync-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
 # Guarda apenas os logs dos ultimos 30 dias.
 Get-ChildItem -Path $logDir -Filter 'sync-*.log' -File |
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } |
-    Remove-Item -Force
+    Remove-Item -Force -ErrorAction SilentlyContinue  # log velho travado nao aborta o sync
 
 function Write-Log([string]$msg) {
     Add-Content -Path $log -Value $msg -Encoding utf8
