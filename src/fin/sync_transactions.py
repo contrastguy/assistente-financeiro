@@ -67,5 +67,10 @@ def sync_transactions(
     ).fetchall()
     gone = [r["id"] for r in pending if r["external_id"] not in seen]
     if gone:
+        marks = ",".join("?" * len(gone))
+        # reconcile refaz o pareamento no fim da rodada; a FK não pode abortar o sync
+        conn.execute(
+            f"UPDATE transactions SET duplicate_of=NULL WHERE duplicate_of IN ({marks})", gone
+        )
         conn.executemany("DELETE FROM transactions WHERE id=?", [(i,) for i in gone])
     return len(txs)

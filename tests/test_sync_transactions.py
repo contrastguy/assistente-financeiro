@@ -150,3 +150,21 @@ def test_installments_mapped(conn, fake_client):
         )
     }
     assert got == {"p": (3, 10), "q": (None, None)}
+
+
+def test_stale_pending_cleanup_clears_duplicate_of(conn, fake_client):
+    acc = _accounts(conn, fake_client)[0]
+    fake_client.transactions_sequence = [
+        [_tx("p1", day="2026-11-05", status="PENDING")],
+        [_tx("n1", day="2026-11-05")],
+    ]
+    _sync(conn, fake_client, acc)
+    pid = conn.execute("select id from transactions where external_id='p1'").fetchone()[0]
+    conn.execute(
+        "insert into transactions(account_id, source, external_id, date, description,"
+        " amount_cents, status, duplicate_of, imported_at) values (?,?,?,?,?,?,?,?,?)",
+        (acc[0], "ofx", "o1", "2026-11-05", "ofx", -1000, "POSTED", pid, NOW),
+    )
+    _sync(conn, fake_client, acc)
+    assert conn.execute("select count(*) from transactions where external_id='p1'").fetchone()[0] == 0
+    assert conn.execute("select duplicate_of from transactions where external_id='o1'").fetchone()[0] is None
