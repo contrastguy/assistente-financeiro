@@ -51,19 +51,55 @@ def test_auth_once_and_header(mock, client):
     assert accs.calls[0].request.url.params["itemId"] == "i1"
 
 
-def test_paginates_transactions(mock, client):
+def test_paginates_transactions_v2_cursor(mock, client):
     auth_route(mock)
-    p1 = {"total": 3, "totalPages": 2, "page": 1, "results": [{"id": "a"}, {"id": "b"}]}
-    p2 = {"total": 3, "totalPages": 2, "page": 2, "results": [{"id": "c"}]}
-    route = mock.get("/transactions").mock(
+    p1 = {"results": [{"id": "a"}, {"id": "b"}], "next": "?accountId=acc&after=cur%2B1"}
+    p2 = {"results": [{"id": "c"}], "next": None}
+    route = mock.get("/v2/transactions").mock(
         side_effect=[httpx.Response(200, json=p1), httpx.Response(200, json=p2)]
     )
     out = client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 31))
     assert [t["id"] for t in out] == ["a", "b", "c"]
     q = route.calls[0].request.url.params
-    assert q["accountId"] == "acc" and q["pageSize"] == "500"
-    assert q["from"] == "2026-10-01" and q["to"] == "2026-10-31"
-    assert [c.request.url.params["page"] for c in route.calls] == ["1", "2"]
+    assert q["accountId"] == "acc"
+    assert q["dateFrom"] == "2026-10-01" and q["dateTo"] == "2026-10-31"
+    assert "after" not in q
+    q2 = route.calls[1].request.url.params
+    assert q2["after"] == "cur+1" and q2["accountId"] == "acc"
+    assert q2["dateFrom"] == "2026-10-01"
+
+
+def test_transactions_fixture_parity(mock, client):
+    auth_route(mock)
+    mock.get("/v2/transactions").respond(200, json=fixture("transactions.json"))
+    txs = client.list_transactions("acc", date(2026, 10, 1), date(2026, 11, 7))
+    assert len(txs) == 6
+    inst = [t for t in txs if t.get("creditCardMetadata")][0]["creditCardMetadata"]
+    assert (inst["installmentNumber"], inst["totalInstallments"]) == (3, 10)
+
+
+def test_transactions_retry_and_reauth(mock, client, sleeps):
+    mock.post("/auth").mock(
+        side_effect=[httpx.Response(200, json={"apiKey": "K1"}), httpx.Response(200, json={"apiKey": "K2"})]
+    )
+    route = mock.get("/v2/transactions").mock(
+        side_effect=[
+            httpx.Response(503),
+            httpx.Response(401),
+            httpx.Response(200, json={"results": [{"id": "z"}], "next": None}),
+        ]
+    )
+    assert client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 2)) == [{"id": "z"}]
+    assert sleeps == [0.5]
+    assert route.calls[2].request.headers["X-API-KEY"] == "K2"
+
+
+def test_get_investment(mock, client):
+    auth_route(mock)
+    route = mock.get("/investments/inv1").respond(200, json=fixture("investment_detail.json"))
+    inv = client.get_investment("inv1")
+    assert inv["isin"] == "BRXXXXCDB001" and inv["dueDate"].startswith("2027-06-30")
+    assert route.call_count == 1
 
 
 def test_other_lists_paginated_and_fixtures(mock, client):

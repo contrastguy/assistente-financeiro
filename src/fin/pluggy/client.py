@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from urllib.parse import parse_qs
 from collections.abc import Callable
 from datetime import date
 from typing import Any
@@ -123,10 +124,27 @@ class PluggyClient:
         return self._paginate("/accounts", {"itemId": item_id})
 
     def list_transactions(self, account_id: str, date_from: date, date_to: date) -> list[dict]:
-        return self._paginate(
-            "/transactions",
-            {"accountId": account_id, "from": date_from.isoformat(), "to": date_to.isoformat()},
-        )
+        """GET /v2/transactions, paginação por cursor (`next` -> `after`)."""
+        path = "/v2/transactions"
+        base = {
+            "accountId": account_id,
+            "dateFrom": date_from.isoformat(),
+            "dateTo": date_to.isoformat(),
+        }
+        results: list[dict] = []
+        params = dict(base)
+        seen: set[str] = set()
+        while True:
+            data = self._get(path, params)
+            results.extend(data.get("results", []))
+            nxt = data.get("next")
+            if not nxt:
+                return results
+            after = parse_qs(nxt.lstrip("?")).get("after", [None])[0]
+            if not after or after in seen:
+                raise PluggyError(path)
+            seen.add(after)
+            params = {**base, "after": after}
 
     def list_bills(self, account_id: str) -> list[dict]:
         return self._paginate("/bills", {"accountId": account_id})
@@ -136,3 +154,6 @@ class PluggyClient:
 
     def list_investment_transactions(self, investment_id: str) -> list[dict]:
         return self._paginate(f"/investments/{investment_id}/transactions", {})
+
+    def get_investment(self, investment_id: str) -> dict:
+        return self._get(f"/investments/{investment_id}")
