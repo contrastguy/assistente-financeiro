@@ -1,0 +1,52 @@
+from datetime import date, timedelta
+
+from conftest import load_fixture
+from fin.health import evaluate_health
+
+TODAY = date(2026, 11, 7)
+
+
+def _item(days=None, **over):
+    item = load_fixture("item.json")
+    item["consentExpiresAt"] = None if days is None else f"{(TODAY + timedelta(days=days)).isoformat()}T12:00:00.000Z"
+    item.update(over)
+    return item
+
+
+def test_health_ok():
+    h = evaluate_health(_item(200), TODAY)
+    assert h.level == "OK" and "Inter" in h.message
+
+
+def test_health_warn_30_days():
+    h = evaluate_health(_item(30), TODAY)
+    assert h.level == "AVISO" and "30 dias" in h.message and "Inter" in h.message
+
+
+def test_health_expired_code():
+    h = evaluate_health(load_fixture("item_expired.json"), TODAY)
+    assert h.level == "ERRO" and "docs/dia-1.md#renovacao" in h.message and "Inter" in h.message
+
+
+def test_health_revoked_code():
+    h = evaluate_health(load_fixture("item_revoked.json"), TODAY)
+    assert h.level == "ERRO" and "docs/dia-1.md#renovacao" in h.message
+
+
+def test_health_login_error():
+    h = evaluate_health(_item(200, status="LOGIN_ERROR"), TODAY)
+    assert h.level == "ERRO" and "docs/dia-1.md#renovacao" not in h.message
+
+
+def test_health_any_error_code():
+    h = evaluate_health(_item(200, error={"code": "SITE_NOT_AVAILABLE", "message": "x"}), TODAY)
+    assert h.level == "ERRO"
+
+
+def test_health_consent_past():
+    h = evaluate_health(_item(-1), TODAY)
+    assert h.level == "ERRO" and "docs/dia-1.md#renovacao" in h.message
+
+
+def test_health_consent_unknown_is_ok():
+    assert evaluate_health(_item(None), TODAY).level == "OK"

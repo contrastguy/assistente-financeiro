@@ -1,0 +1,70 @@
+"""Sincronização de item, contas e faturas."""
+from __future__ import annotations
+
+import sqlite3
+
+from fin.health import Health
+from fin.normalize import local_date, number_tail, to_cents
+
+
+def upsert_item(conn: sqlite3.Connection, item: dict, health: Health, now: str) -> None:
+    connector = item.get("connector") or {}
+    conn.execute(
+        """INSERT INTO items(id, connector_id, connector_name, active, status, error_code,
+               consent_expires_at, last_updated_at, health_level, health_message, checked_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET connector_id=excluded.connector_id,
+               connector_name=excluded.connector_name, active=excluded.active,
+               status=excluded.status, error_code=excluded.error_code,
+               consent_expires_at=excluded.consent_expires_at,
+               last_updated_at=excluded.last_updated_at, health_level=excluded.health_level,
+               health_message=excluded.health_message, checked_at=excluded.checked_at""",
+        (item["id"], connector.get("id"), connector.get("name"), 1, item.get("status"),
+         (item.get("error") or {}).get("code"), item.get("consentExpiresAt"),
+         item.get("lastUpdatedAt"), health.level, health.message, now),
+    )
+    conn.commit()
+
+
+def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> list[int]:
+    connector_id = item["connector"]["id"]
+    ids: list[int] = []
+    for acc in client.list_accounts(item["id"]):
+        tail = number_tail(acc.get("number"))
+        key = f"{connector_id}:{acc['subtype']}:{tail}"
+        credit = acc.get("creditData") or {}
+        row = conn.execute(
+            """INSERT INTO accounts(account_key, pluggy_account_id, item_id, type, subtype, name,
+                   number_tail, balance_cents, credit_limit_cents, available_limit_cents, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(account_key) DO UPDATE SET pluggy_account_id=excluded.pluggy_account_id,
+                   item_id=excluded.item_id, type=excluded.type, subtype=excluded.subtype,
+                   name=excluded.name, number_tail=excluded.number_tail,
+                   balance_cents=excluded.balance_cents,
+                   credit_limit_cents=excluded.credit_limit_cents,
+                   available_limit_cents=excluded.available_limit_cents,
+                   updated_at=excluded.updated_at
+               RETURNING id""",
+            (key, acc["id"], item["id"], acc["type"], acc["subtype"], acc.get("name") or "",
+             tail, to_cents(acc.get("balance")) or 0, to_cents(credit.get("creditLimit")),
+             to_cents(credit.get("availableCreditLimit")), now),
+        ).fetchone()
+        ids.append(row[0])
+    conn.commit()
+    return ids
+
+
+def sync_bills(conn: sqlite3.Connection, client, account_id: int, pluggy_account_id: str) -> int:
+    bills = client.list_bills(pluggy_account_id)
+    for bill in bills:
+        conn.execute(
+            """INSERT INTO bills(pluggy_bill_id, account_id, due_date, total_cents, minimum_cents)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(pluggy_bill_id) DO UPDATE SET account_id=excluded.account_id,
+                   due_date=excluded.due_date, total_cents=excluded.total_cents,
+                   minimum_cents=excluded.minimum_cents""",
+            (bill["id"], account_id, local_date(bill["dueDate"]),
+             to_cents(bill.get("totalAmount")) or 0, to_cents(bill.get("minimumPaymentAmount"))),
+        )
+    conn.commit()
+    return len(bills)

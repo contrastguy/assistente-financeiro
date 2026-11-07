@@ -1,0 +1,65 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from fin.db import connect, migrate
+
+FIXTURES = Path(__file__).parent / "fixtures" / "pluggy"
+
+
+def load_fixture(name: str):
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _results(data):
+    return data["results"] if isinstance(data, dict) and "results" in data else data
+
+
+class FakeClient:
+    """Stub em memória com os nomes de método do PluggyClient.
+
+    Testes sobrescrevem os dados atribuindo aos atributos (item, accounts, bills, ...).
+    """
+
+    def __init__(self):
+        self.item = load_fixture("item.json")
+        self.accounts = _results(load_fixture("accounts.json"))
+        self.bills = _results(load_fixture("bills.json"))
+        self.transactions = _results(load_fixture("transactions.json"))
+        self.investments = _results(load_fixture("investments.json"))
+        self.investment_transactions = _results(load_fixture("investment_transactions.json"))
+        self.investment_detail = load_fixture("investment_detail.json")
+
+    def get_item(self, item_id):
+        return self.item
+
+    def list_accounts(self, item_id):
+        return self.accounts
+
+    def list_transactions(self, account_id, date_from, date_to):
+        return self.transactions
+
+    def list_bills(self, account_id):
+        return self.bills
+
+    def list_investments(self, item_id):
+        return self.investments
+
+    def list_investment_transactions(self, investment_id):
+        return self.investment_transactions
+
+    def get_investment(self, investment_id):
+        return self.investment_detail
+
+
+@pytest.fixture
+def conn(tmp_path):
+    c = connect(tmp_path / "fin.db")
+    migrate(c)
+    return c
+
+
+@pytest.fixture
+def fake_client():
+    return FakeClient()

@@ -1,0 +1,43 @@
+"""Avaliação da saúde da conexão (item) com a Pluggy."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from typing import Literal
+
+from fin.normalize import local_date
+
+RENEW_HINT = "Renove o consentimento: veja docs/dia-1.md#renovacao"
+_BAD_STATUS = {"LOGIN_ERROR", "OUTDATED", "WAITING_USER_INPUT"}
+WARN_DAYS = 30
+
+
+@dataclass(frozen=True)
+class Health:
+    level: Literal["OK", "AVISO", "ERRO"]
+    message: str
+
+
+def evaluate_health(item: dict, today: date) -> Health:
+    name = (item.get("connector") or {}).get("name") or "Conector"
+    status = item.get("status")
+    code = (item.get("error") or {}).get("code")
+    consent = item.get("consentExpiresAt")
+    days = (date.fromisoformat(local_date(consent)) - today).days if consent else None
+
+    problems: list[str] = []
+    if code:
+        problems.append(f"erro {code}")
+    if status in _BAD_STATUS:
+        problems.append(f"status {status}")
+    expired = days is not None and days < 0
+    if expired:
+        problems.append("consentimento vencido")
+    if problems:
+        msg = f"{name}: {', '.join(problems)}."
+        if expired or (code and code.startswith("USER_AUTHORIZATION")):
+            msg += f" {RENEW_HINT}"
+        return Health("ERRO", msg)
+    if days is not None and days <= WARN_DAYS:
+        return Health("AVISO", f"{name}: consentimento vence em {days} dias. {RENEW_HINT}")
+    return Health("OK", f"{name}: conexão OK.")
