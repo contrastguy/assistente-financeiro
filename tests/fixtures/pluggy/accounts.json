@@ -1,0 +1,37 @@
+{
+  "page": 1,
+  "total": 2,
+  "totalPages": 1,
+  "results": [
+    {
+      "id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "type": "BANK",
+      "subtype": "CHECKING_ACCOUNT",
+      "number": "0001/12345-0",
+      "name": "Conta Corrente",
+      "balance": 1209.5,
+      "itemId": "11111111-1111-4111-8111-111111111111",
+      "currencyCode": "BRL",
+      "bankData": {"transferNumber": "0001/12345-0", "closingBalance": 1209.5, "overdraftContractedLimit": 0}
+    },
+    {
+      "id": "aaaaaaaa-0000-4000-8000-000000000002",
+      "type": "CREDIT",
+      "subtype": "CREDIT_CARD",
+      "number": "xxxx8670",
+      "name": "Mastercard Black",
+      "balance": 1209.5,
+      "itemId": "11111111-1111-4111-8111-111111111111",
+      "currencyCode": "BRL",
+      "creditData": {
+        "level": "BLACK",
+        "brand": "MASTERCARD",
+        "creditLimit": 3000,
+        "availableCreditLimit": 2000.25,
+        "minimumPayment": 161.9,
+        "status": "ACTIVE",
+        "holderType": "MAIN"
+      }
+    }
+  ]
+}

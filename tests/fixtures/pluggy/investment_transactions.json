@@ -1,0 +1,9 @@
+{
+  "total": 2,
+  "totalPages": 1,
+  "page": 1,
+  "results": [
+    {"id": "xxxxxxxx-0000-4000-8000-000000000001", "amount": 4800, "description": null, "value": 960, "quantity": 5, "tradeDate": "2026-02-01T00:00:00.000Z", "date": "2026-02-01T00:00:00.000Z", "type": "BUY", "movementType": "CREDIT", "netAmount": null, "agreedRate": null, "brokerageNumber": null, "expenses": {"serviceTax": 0, "brokerageFee": 0, "incomeTax": 0, "other": 0, "iof": 0}},
+    {"id": "xxxxxxxx-0000-4000-8000-000000000002", "amount": 100, "description": null, "value": 1000, "quantity": 0.1, "tradeDate": "2026-09-15T00:00:00.000Z", "date": "2026-09-15T00:00:00.000Z", "type": "SELL", "movementType": "DEBIT", "netAmount": 95, "agreedRate": null, "brokerageNumber": "1234", "expenses": {"serviceTax": 0, "brokerageFee": 0, "incomeTax": 5, "other": 0, "iof": 0}}
+  ]
+}

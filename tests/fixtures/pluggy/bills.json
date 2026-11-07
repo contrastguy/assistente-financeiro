@@ -1,0 +1,18 @@
+{
+  "page": 1,
+  "total": 1,
+  "totalPages": 1,
+  "results": [
+    {
+      "id": "bbbbbbbb-0000-4000-8000-000000000001",
+      "dueDate": "2026-11-20T00:00:00",
+      "billClosingDate": "2026-11-13T00:00:00",
+      "totalAmount": 1209.5,
+      "totalAmountCurrencyCode": "BRL",
+      "minimumPaymentAmount": 161.9,
+      "allowsInstallments": true,
+      "financeCharges": [],
+      "payments": []
+    }
+  ]
+}

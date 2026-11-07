@@ -1,0 +1,157 @@
+import json
+import logging
+from datetime import date
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+from fin.pluggy.client import PluggyClient, PluggyError
+
+BASE = "https://api.pluggy.ai"
+FIX = Path(__file__).parent / "fixtures" / "pluggy"
+SECRET = "s3cr3t-value-xyz"
+
+
+def fixture(name):
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def sleeps():
+    return []
+
+
+@pytest.fixture
+def client(sleeps):
+    return PluggyClient("cid", SECRET, sleep=sleeps.append)
+
+
+@pytest.fixture
+def mock():
+    with respx.mock(base_url=BASE, assert_all_called=False) as m:
+        yield m
+
+
+def auth_route(mock, key="KEY1"):
+    return mock.post("/auth").respond(200, json={"apiKey": key})
+
+
+def test_auth_once_and_header(mock, client):
+    auth = auth_route(mock)
+    item = mock.get("/items/i1").respond(200, json=fixture("item.json"))
+    accs = mock.get("/accounts").respond(200, json=fixture("accounts.json"))
+    assert client.get_item("i1")["connector"]["id"] == 823
+    assert len(client.list_accounts("i1")) == 2
+    assert auth.call_count == 1
+    assert json.loads(auth.calls[0].request.content) == {"clientId": "cid", "clientSecret": SECRET}
+    assert item.calls[0].request.headers["X-API-KEY"] == "KEY1"
+    assert accs.calls[0].request.headers["X-API-KEY"] == "KEY1"
+    assert accs.calls[0].request.url.params["itemId"] == "i1"
+
+
+def test_paginates_transactions(mock, client):
+    auth_route(mock)
+    p1 = {"total": 3, "totalPages": 2, "page": 1, "results": [{"id": "a"}, {"id": "b"}]}
+    p2 = {"total": 3, "totalPages": 2, "page": 2, "results": [{"id": "c"}]}
+    route = mock.get("/transactions").mock(
+        side_effect=[httpx.Response(200, json=p1), httpx.Response(200, json=p2)]
+    )
+    out = client.list_transactions("acc", date(2026, 10, 1), date(2026, 10, 31))
+    assert [t["id"] for t in out] == ["a", "b", "c"]
+    q = route.calls[0].request.url.params
+    assert q["accountId"] == "acc" and q["pageSize"] == "500"
+    assert q["from"] == "2026-10-01" and q["to"] == "2026-10-31"
+    assert [c.request.url.params["page"] for c in route.calls] == ["1", "2"]
+
+
+def test_other_lists_paginated_and_fixtures(mock, client):
+    auth_route(mock)
+    mock.get("/bills").respond(200, json=fixture("bills.json"))
+    mock.get("/investments").respond(200, json=fixture("investments.json"))
+    mock.get("/investments/inv1/transactions").respond(200, json=fixture("investment_transactions.json"))
+    assert client.list_bills("acc")[0]["totalAmount"] == 1209.5
+    assert [i["isin"] for i in client.list_investments("i1")] == ["BRXXXXCDB001", None]
+    assert len(client.list_investment_transactions("inv1")) == 2
+
+
+def test_reauth_on_401(mock, client):
+    auth = mock.post("/auth").mock(
+        side_effect=[httpx.Response(200, json={"apiKey": "K1"}), httpx.Response(200, json={"apiKey": "K2"})]
+    )
+    route = mock.get("/items/i1").mock(
+        side_effect=[httpx.Response(401, json={}), httpx.Response(200, json=fixture("item.json"))]
+    )
+    assert client.get_item("i1")["status"] == "UPDATED"
+    assert auth.call_count == 2
+    assert route.calls[1].request.headers["X-API-KEY"] == "K2"
+
+
+def test_401_twice_fails(mock, client):
+    auth_route(mock)
+    mock.get("/items/i1").respond(401, json={})
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.status == 401
+
+
+def test_retries_5xx_then_fails(mock, client, sleeps):
+    auth_route(mock)
+    route = mock.get("/items/i1").respond(503, json={"code": "UNAVAILABLE"})
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.status == 503 and e.value.code == "UNAVAILABLE"
+    assert route.call_count == 3
+    assert sleeps == [0.5, 1.0]
+    assert "/items/i1" in str(e.value)
+
+
+def test_retries_429(mock, client, sleeps):
+    auth_route(mock)
+    mock.get("/items/i1").mock(
+        side_effect=[httpx.Response(429), httpx.Response(200, json=fixture("item.json"))]
+    )
+    assert client.get_item("i1")["id"]
+    assert sleeps == [0.5]
+
+
+def test_4xx_not_retried(mock, client, sleeps):
+    auth_route(mock)
+    route = mock.get("/items/i1").respond(404, json={"message": "nope"})
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.status == 404 and route.call_count == 1 and sleeps == []
+
+
+def test_transport_error_wrapped_without_body(mock, client, caplog):
+    mock.post("/auth").mock(side_effect=httpx.ConnectError("boom"))
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.status is None
+    assert SECRET not in str(e.value) and SECRET not in repr(e.value)
+    assert e.value.__cause__ is None and e.value.__suppress_context__
+    assert SECRET not in caplog.text
+
+
+def test_error_never_contains_secret(mock, client, caplog):
+    caplog.set_level(logging.DEBUG)
+    mock.post("/auth").mock(
+        side_effect=lambda req: httpx.Response(
+            401, json={"code": "BAD", "message": "invalid", "echo": req.content.decode()}
+        )
+    )
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.status == 401
+    assert SECRET not in str(e.value)
+    assert SECRET not in repr(e.value)
+    assert SECRET not in caplog.text
+
+
+def test_code_echoing_secret_is_dropped(mock, client):
+    mock.post("/auth").respond(401, json={"code": SECRET})
+    with pytest.raises(PluggyError) as e:
+        client.get_item("i1")
+    assert e.value.code is None and SECRET not in str(e.value)

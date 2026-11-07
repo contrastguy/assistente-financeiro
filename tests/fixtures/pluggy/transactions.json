@@ -1,0 +1,14 @@
+{
+  "total": 6,
+  "totalPages": 1,
+  "page": 1,
+  "results": [
+    {"id": "tttttttt-0000-4000-8000-000000000001", "description": "Mercado Exemplo", "descriptionRaw": "MERCADO EXEMPLO", "currencyCode": "BRL", "amount": -212.45, "date": "2026-10-15T00:00:00.000Z", "balance": 4439.4, "category": "Supermarkets", "accountId": "aaaaaaaa-0000-4000-8000-000000000001", "status": "POSTED", "type": "DEBIT"},
+    {"id": "tttttttt-0000-4000-8000-000000000002", "description": "Compra com sinal positivo", "descriptionRaw": "COMPRA CARTAO", "currencyCode": "BRL", "amount": 89.9, "date": "2026-10-14T00:00:00.000Z", "balance": 4651.85, "category": "Shopping", "accountId": "aaaaaaaa-0000-4000-8000-000000000001", "status": "POSTED", "type": "DEBIT"},
+    {"id": "tttttttt-0000-4000-8000-000000000003", "description": "Salario Empresa Ficticia", "descriptionRaw": "SALARIO", "currencyCode": "BRL", "amount": 5000, "date": "2026-10-05T00:00:00.000Z", "balance": 9000, "category": "Salary", "accountId": "aaaaaaaa-0000-4000-8000-000000000001", "status": "POSTED", "type": "CREDIT"},
+    {"id": "tttttttt-0000-4000-8000-000000000004", "description": "Padaria do Zé", "descriptionRaw": "PADARIA DO ZE", "currencyCode": "BRL", "amount": -18.5, "date": "2026-11-06T00:00:00.000Z", "balance": null, "category": null, "accountId": "aaaaaaaa-0000-4000-8000-000000000001", "status": "PENDING", "type": "DEBIT"},
+    {"id": "tttttttt-0000-4000-8000-000000000005", "description": "Loja Exemplo parcela 3/10", "descriptionRaw": "LOJA EXEMPLO", "currencyCode": "BRL", "amount": -159.2, "date": "2026-10-14T00:00:00.000Z", "balance": null, "category": "Shopping", "accountId": "aaaaaaaa-0000-4000-8000-000000000002", "status": "POSTED", "type": "DEBIT",
+     "creditCardMetadata": {"totalAmount": 1592, "totalInstallments": 10, "installmentNumber": 3, "purchaseDate": "2026-08-14T00:00:00.000Z", "payeeMCC": 1234, "cardNumber": "8670", "billId": "bbbbbbbb-0000-4000-8000-000000000001", "billForecastDate": "2026-10", "paymentType": "INSTALLMENT"}},
+    {"id": "tttttttt-0000-4000-8000-000000000006", "description": "Café São João – Açaí", "descriptionRaw": "CAFE SAO JOAO ACAI", "currencyCode": "BRL", "amount": -32, "date": "2026-10-20T00:00:00.000Z", "balance": null, "category": "Eating out", "accountId": "aaaaaaaa-0000-4000-8000-000000000002", "status": "POSTED", "type": "DEBIT"}
+  ]
+}
