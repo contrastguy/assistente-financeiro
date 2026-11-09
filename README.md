@@ -43,7 +43,7 @@ Todos aceitam `--json`.
 | `fin regra add PADRAO CATEGORIA` | cria regra de categoria (vale também para o passado) |
 | `fin regra list` | lista as regras |
 
-Use `uv run fin ...` se o ambiente não estiver ativado. Valor que a Pluggy não informou (saldo, total de fatura) aparece como `-`.
+Use `uv run python -m fin ...` (não `uv run fin`: o Controle de Aplicativo do Windows bloqueia o `fin.exe` gerado pelo uv). Valor que a Pluggy não informou (saldo, total de fatura) aparece como `-`.
 
 ### Import OFX
 

@@ -1,4 +1,4 @@
-# Executado pela tarefa agendada fin-sync: roda `uv run fin sync` com log diario.
+# Executado pela tarefa agendada fin-sync: roda `uv run python -m fin sync` com log diario.
 # Nao recebe nem grava segredos; o .env e lido pelo proprio fin em tempo de execucao.
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
@@ -38,7 +38,7 @@ if (-not $uv) {
 Write-Log ("[{0}] fin sync iniciado" -f (Get-Date -Format 's'))
 # Redireciona stdout+stderr do processo filho; erros nativos nao viram excecao do PowerShell.
 $ErrorActionPreference = 'Continue'
-& $uv run fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+& $uv run python -m fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 $code = $LASTEXITCODE
 Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $code)
 exit $code
