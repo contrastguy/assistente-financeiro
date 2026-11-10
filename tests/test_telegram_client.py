@@ -1,0 +1,94 @@
+import json
+
+import httpx
+import pytest
+import respx
+
+from fin.telegram.client import TelegramClient, TelegramError
+
+BASE = "https://api.telegram.org"
+TOKEN = "TOKEN123:abc"
+URL = f"/bot{TOKEN}"
+
+
+@pytest.fixture
+def client():
+    return TelegramClient(TOKEN)
+
+
+@respx.mock(base_url=BASE)
+def test_send_message_plain_text_with_buttons(respx_mock, client):
+    route = respx_mock.post(f"{URL}/sendMessage").respond(
+        json={"ok": True, "result": {"message_id": 42}}
+    )
+    got = client.send_message(7, "<b>x</b>", [[("Normal, não avisar mais", "sup:5")]])
+    assert got == 42
+    body = json.loads(route.calls.last.request.content)
+    assert body["text"] == "<b>x</b>"
+    assert "parse_mode" not in body
+    assert body["chat_id"] == 7
+    assert body["link_preview_options"] == {"is_disabled": True}
+    assert body["reply_markup"] == {
+        "inline_keyboard": [[{"text": "Normal, não avisar mais", "callback_data": "sup:5"}]]
+    }
+
+
+@respx.mock(base_url=BASE)
+def test_get_updates_passes_offset_and_allowed_updates(respx_mock, client):
+    route = respx_mock.post(f"{URL}/getUpdates").respond(
+        json={"ok": True, "result": [{"update_id": 10}]}
+    )
+    assert client.get_updates(10) == [{"update_id": 10}]
+    body = json.loads(route.calls.last.request.content)
+    assert body["offset"] == 10
+    assert body["timeout"] == 25
+    assert body["allowed_updates"] == ["message", "callback_query"]
+
+
+@respx.mock(base_url=BASE)
+def test_answer_callback(respx_mock, client):
+    route = respx_mock.post(f"{URL}/answerCallbackQuery").respond(json={"ok": True, "result": True})
+    assert client.answer_callback("cb1", "ok") is None
+    body = json.loads(route.calls.last.request.content)
+    assert body == {"callback_query_id": "cb1", "text": "ok"}
+
+
+@respx.mock(base_url=BASE)
+def test_error_never_contains_token(respx_mock, client):
+    respx_mock.post(f"{URL}/sendMessage").respond(
+        401, json={"ok": False, "description": "Unauthorized"}
+    )
+    with pytest.raises(TelegramError) as ei:
+        client.send_message(1, "x")
+    assert "TOKEN123:abc" not in str(ei.value)
+    assert "Unauthorized" in str(ei.value)
+    assert ei.value.status == 401
+
+    respx_mock.post(f"{URL}/sendMessage").mock(side_effect=httpx.ConnectError("boom"))
+    with pytest.raises(TelegramError) as ei:
+        client.send_message(1, "x")
+    assert "TOKEN123:abc" not in str(ei.value)
+    assert "TOKEN123:abc" not in repr(ei.value)
+    assert ei.value.status is None
+    assert ei.value.__cause__ is None and ei.value.__context__ is None
+
+
+@respx.mock(base_url=BASE)
+def test_ok_false_with_http_200_raises(respx_mock, client):
+    respx_mock.post(f"{URL}/sendMessage").respond(json={"ok": False, "description": "Bad"})
+    with pytest.raises(TelegramError, match="Bad"):
+        client.send_message(1, "x")
+
+
+@respx.mock(base_url=BASE)
+def test_429_exposes_retry_after(respx_mock, client):
+    respx_mock.post(f"{URL}/sendMessage").respond(
+        429, json={"ok": False, "parameters": {"retry_after": 7}}
+    )
+    with pytest.raises(TelegramError) as ei:
+        client.send_message(1, "x")
+    assert ei.value.retry_after == 7
+
+
+def test_repr_hides_token(client):
+    assert "TOKEN123" not in repr(client)

@@ -1,0 +1,89 @@
+"""Cliente HTTP fino da Telegram Bot API (long polling, sem webhook)."""
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+BASE_URL = "https://api.telegram.org"
+ALLOWED_UPDATES = ["message", "callback_query"]
+
+
+class TelegramError(Exception):
+    """Erro da API do Telegram. A mensagem nunca traz URL nem token."""
+
+    def __init__(
+        self,
+        method: str,
+        status: int | None = None,
+        description: str | None = None,
+        retry_after: int | None = None,
+    ):
+        self.method = method
+        self.status = status
+        self.description = description
+        self.retry_after = retry_after
+        super().__init__(f"Telegram {method}: status={status} {description}")
+
+
+class TelegramClient:
+    def __init__(self, token: str, *, http: httpx.Client | None = None):
+        self._token = token
+        self._http = http or httpx.Client(timeout=30)
+
+    def __repr__(self) -> str:
+        return "TelegramClient(token='***')"
+
+    def _call(self, method: str, payload: dict[str, Any], timeout: float = 30) -> Any:
+        url = f"{BASE_URL}/bot{self._token}/{method}"
+        resp = None
+        failed = False
+        try:
+            resp = self._http.post(url, json=payload, timeout=timeout)
+        except httpx.HTTPError:
+            failed = True
+        # raise fora do except: a exceção do httpx (com a URL/token) não fica em __context__
+        if failed or resp is None:
+            raise TelegramError(method, None, "sem resposta")
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            body = {}
+        if resp.status_code >= 400 or body.get("ok") is not True:
+            desc = body.get("description")
+            params = body.get("parameters")
+            retry = params.get("retry_after") if isinstance(params, dict) else None
+            raise TelegramError(
+                method,
+                resp.status_code,
+                desc if isinstance(desc, str) else None,
+                retry if isinstance(retry, int) else None,
+            )
+        return body.get("result")
+
+    def get_updates(self, offset: int | None, timeout: int = 25) -> list[dict]:
+        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ALLOWED_UPDATES}
+        if offset is not None:
+            payload["offset"] = offset
+        return self._call("getUpdates", payload, timeout=timeout + 10)
+
+    def send_message(
+        self, chat_id: int, text: str, buttons: list[list[tuple[str, str]]] | None = None
+    ) -> int:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }
+        if buttons:
+            payload["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": t, "callback_data": d} for t, d in row] for row in buttons
+                ]
+            }
+        return self._call("sendMessage", payload)["message_id"]
+
+    def answer_callback(self, callback_id: str, text: str) -> None:
+        self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
