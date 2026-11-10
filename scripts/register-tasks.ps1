@@ -54,7 +54,8 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers `
 Write-Host "Tarefa '$taskName' registrada ($user, diario 07:00 + no logon, StartWhenAvailable)."
 Write-Host "Logs: $(Join-Path $root 'data\logs')"
 
-# fin-bot: laco de long polling; sobe no logon, sem limite de tempo, reinicia se cair.
+# fin-bot: laco de long polling; sobe no logon, sem limite de tempo. O run-bot.ps1 ja reinicia
+# o bot quando ele cai; o RestartCount abaixo e a segunda camada (se o proprio wrapper morrer).
 $botAction = New-ScheduledTaskAction -Execute $shell.Source `
     -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$botWrapper`"" `
     -WorkingDirectory $root

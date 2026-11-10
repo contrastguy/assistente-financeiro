@@ -52,7 +52,7 @@ Start-ScheduledTask fin-bot
 ```
 
 - `fin-sync`: coleta diária às 07:00 e no logon; depois do sync roda o `fin vigia` (mesmo se o sync falhou).
-- `fin-bot`: sobe no logon, sem limite de tempo, e reinicia sozinho se cair. Logs em `data\logs\bot-AAAA-MM-DD.log`.
+- `fin-bot`: sobe no logon, sem limite de tempo. Se o bot cair, o `scripts\run-bot.ps1` registra o código de saída no log e o sobe de novo em 30 s (o reinício da própria tarefa fica como segunda camada). Logs em `data\logs\bot-AAAA-MM-DD.log`.
 
 Para remover as duas: `pwsh scripts\register-tasks.ps1 -Unregister`.
 
@@ -60,6 +60,13 @@ Para remover as duas: `pwsh scripts\register-tasks.ps1 -Unregister`.
 
 1. O inventário chega no Telegram em poucos segundos.
 2. Mande `/saldo` e confira a resposta.
-3. Se não chegar nada, veja o log do dia em `data\logs\bot-*.log` (o log nunca contém o token).
+3. Se não chegar nada, veja o log `data\logs\bot-*.log` mais recente (o log nunca contém o token).
 
-Para rodar o bot no terminal, sem a tarefa: `uv run python -m fin bot` (Ctrl+C encerra).
+Para rodar o bot no terminal, sem a tarefa, pare a tarefa antes (dois bots lendo o mesmo token dão erro 409 no Telegram e mandam mensagens repetidas):
+
+```powershell
+Stop-ScheduledTask fin-bot
+uv run python -m fin bot
+```
+
+Ctrl+C encerra. Depois, para voltar ao normal: `Start-ScheduledTask fin-bot`.
