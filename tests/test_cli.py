@@ -288,3 +288,17 @@ def test_cli_status_renewal_warning(cli_runner, db_path, use_fake, monkeypatch):
     rows = {r["item_id"]: r for r in json.loads(cli_runner.invoke(app, ["status", "--json"]).stdout)}
     [w] = rows[ITEM]["renewal_warnings"]
     assert "8670" in w["message"] and rows["novo-item"]["renewal_warnings"] == []
+
+
+def test_vigia_command(cli_runner, db_path, monkeypatch):
+    from datetime import datetime, timezone
+    _seed(db_path, accounts=[("a1", "Conta", 0)])
+    monkeypatch.setattr(cli, "_now_utc", lambda: datetime(2026, 11, 7, 15, 0, tzinfo=timezone.utc))
+    res = cli_runner.invoke(app, ["vigia"])
+    assert res.exit_code == 0, res.output
+    assert "base inicial" in res.stdout
+    res = cli_runner.invoke(app, ["vigia"])
+    assert res.exit_code == 0, res.output
+    assert "Vigia: 0 novos (0 na fila, 0 no resumo, 0 silenciados)" in res.stdout
+    res = cli_runner.invoke(app, ["vigia", "--json"])
+    assert json.loads(res.stdout)["new"] == 0

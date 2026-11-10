@@ -58,6 +58,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _consent_date(iso: str | None) -> str:
     return br_date(local_date(iso)) if iso else "-"
 
@@ -126,6 +130,22 @@ def sync(json_out: JsonOpt = False) -> None:
             typer.echo(f"{r['health_level'] or '?':<5} {r['item_id']}{mark}  {r['message']}")
     if any(not r["ok"] or r["health_level"] == "ERRO" for r in rows):
         raise typer.Exit(1)
+
+
+@app.command()
+def vigia(json_out: JsonOpt = False) -> None:
+    """Roda o Vigia: detecta o que é novo e enfileira os avisos (não envia nada)."""
+    from fin.vigia.runner import run_vigia
+    with _errors(), _open(load_db_path()) as conn:
+        report = run_vigia(conn, _now_utc())
+        conn.commit()
+    if json_out:
+        _print_json(asdict(report))
+    elif report.baseline:
+        typer.echo("Vigia: base inicial criada; inventário na fila.")
+    else:
+        typer.echo(f"Vigia: {report.new} novos ({report.queued} na fila,"
+                   f" {report.digest} no resumo, {report.suppressed} silenciados)")
 
 
 @app.command()
