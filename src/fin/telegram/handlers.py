@@ -1,0 +1,124 @@
+"""Tratamento das atualizações do Telegram: comandos, botão de silenciar e allowlist do chat.
+
+Sem commit aqui: quem commita é o laço do bot.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, datetime
+
+from fin import queries
+from fin.cli import _MONTH_RE
+from fin.fmt import br_date, format_brl
+from fin.normalize import local_date
+from fin.vigia.rules import item_accounts_label
+
+AJUDA = (
+    "Comandos:\n"
+    "/saldo - saldo de cada conta\n"
+    "/gastos [AAAA-MM] - gastos por categoria no mês\n"
+    "/faturas - faturas de cartão a vencer\n"
+    "/status - saúde das conexões\n"
+    "/ajuda - esta lista"
+)
+LIVRE = "Ainda não converso livremente (vem na próxima etapa). Comandos: /ajuda"
+
+
+def _saldo(conn: sqlite3.Connection) -> str:
+    rows = queries.balances(conn)
+    if not rows:
+        return "Nenhuma conta."
+    lines = []
+    for r in rows:
+        line = f"{r['name']}: {format_brl(r['balance_cents'])}"
+        if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
+            line += (f" (limite disponível {format_brl(r['available_limit_cents'])}"
+                     f" de {format_brl(r['credit_limit_cents'])})")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _gastos(conn: sqlite3.Connection, arg: str | None, today: date) -> str:
+    month = arg or today.strftime("%Y-%m")
+    if not _MONTH_RE.fullmatch(month):
+        return "Mês inválido. Use /gastos AAAA-MM."
+    rows = queries.spending(conn, month)
+    lines = [f"Gastos de {month[5:]}/{month[:4]}:"]
+    lines += [f"{r['category']}: {format_brl(r['total_cents'])}" for r in rows]
+    lines.append(f"Total: {format_brl(sum(r['total_cents'] for r in rows))}")
+    return "\n".join(lines)
+
+
+def _faturas(conn: sqlite3.Connection, today: date) -> str:
+    rows = queries.upcoming_bills(conn, today)
+    if not rows:
+        return "Nenhuma fatura a vencer."
+    return "\n".join(
+        f"{br_date(r['due_date'])} {r['account_name']}: {format_brl(r['total_cents'])}"
+        f" (mínimo {format_brl(r['minimum_cents'])})" for r in rows)
+
+
+def _status(conn: sqlite3.Connection) -> str:
+    active = {i for (i,) in conn.execute("SELECT id FROM items WHERE active = 1")}
+    lines = []
+    for r in queries.status(conn):
+        if r["item_id"] not in active:
+            continue
+        consent = br_date(local_date(r["consent_expires_at"])) if r["consent_expires_at"] else "-"
+        lines.append(f"{r['health_level']} {item_accounts_label(conn, r['item_id'])}: "
+                     f"{r['health_message']} · consentimento até {consent}")
+    return "\n".join(lines) or "Nenhuma conexão ativa."
+
+
+def _command(conn: sqlite3.Connection, text: str, today: date) -> str:
+    parts = text.split()
+    cmd = parts[0].split("@")[0].lower()
+    if cmd in ("/start", "/ajuda"):
+        return AJUDA
+    if cmd == "/saldo":
+        return _saldo(conn)
+    if cmd == "/gastos":
+        return _gastos(conn, parts[1] if len(parts) > 1 else None, today)
+    if cmd == "/faturas":
+        return _faturas(conn, today)
+    if cmd == "/status":
+        return _status(conn)
+    return LIVRE
+
+
+def _suppress(conn: sqlite3.Connection, data: str, now_utc: datetime) -> str:
+    try:
+        alert_id = int(data[4:])
+    except ValueError:
+        alert_id = None
+    row = conn.execute("SELECT rule, target, silenceable FROM alerts WHERE id = ?",
+                       (alert_id,)).fetchone() if alert_id is not None else None
+    if row is None or not row[2]:
+        return "Esse aviso não pode ser silenciado."
+    conn.execute("INSERT OR IGNORE INTO alert_suppressions(rule, target, created_at)"
+                 " VALUES (?, ?, ?)",
+                 (row[0], row[1], now_utc.isoformat(timespec="seconds")))
+    return "Ok, não aviso mais sobre isso."
+
+
+def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
+                  today: date, now_utc: datetime) -> None:
+    """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado."""
+    message = update.get("message")
+    if message is not None:
+        if message.get("chat", {}).get("id") != chat_id:
+            return
+        text = message.get("text")
+        if not text or not text.strip():
+            return
+        text = text.strip()
+        reply = _command(conn, text, today) if text.startswith("/") else LIVRE
+        client.send_message(chat_id, reply)
+        return
+    query = update.get("callback_query")
+    if query is not None:
+        if query.get("message", {}).get("chat", {}).get("id") != chat_id:
+            return
+        data = query.get("data") or ""
+        if data.startswith("sup:"):
+            client.answer_callback(query["id"], _suppress(conn, data, now_utc))
