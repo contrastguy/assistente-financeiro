@@ -134,6 +134,9 @@ def rule_outlier(conn, today: date, cfg: VigiaConfig, since: date | None) -> lis
     out = []
     for cat, txs in by_cat.items():
         for t in txs:
+            # PENDING ganha outro id ao postar (o sync apaga e insere): só POSTED é candidato
+            if t["status"] != "POSTED":
+                continue
             if since is not None and t["date"][:10] < since.isoformat():
                 continue
             amount = abs(t["amount_cents"])
@@ -168,7 +171,12 @@ def _next_month(ym: str) -> str:
 
 
 def recurrences(conn, today: date, cfg: VigiaConfig) -> list[dict]:
-    """Estabelecimentos com cobrança em dois meses-calendário consecutivos de valor parecido."""
+    """Estabelecimentos com cobrança em dois meses-calendário consecutivos de valor parecido.
+
+    O par de meses só conta se em cada um dos dois houver EXATAMENTE uma cobrança do
+    estabelecimento e as duas ficarem dentro de ±sub_tolerance: assim mercado e Uber
+    (várias por mês) não viram assinatura.
+    """
     rows = _spending_rows(
         conn, "v.amount_cents < 0"
               " AND (v.total_installments IS NULL OR v.total_installments <= 1)")
@@ -185,11 +193,12 @@ def recurrences(conn, today: date, cfg: VigiaConfig) -> list[dict]:
             by_month.setdefault(_month_key(t["date"]), []).append(abs(t["amount_cents"]))
         pair = None
         for ym in sorted(by_month):
-            nxt = _next_month(ym)
-            if nxt in by_month and any(
-                    abs(a - b) <= cfg.sub_tolerance * max(a, b)
-                    for a in by_month[ym] for b in by_month[nxt]):
-                pair = (ym, nxt)
+            cur, nxt = by_month[ym], by_month.get(_next_month(ym), [])
+            if len(cur) != 1 or len(nxt) != 1:
+                continue
+            (a,), (b,) = cur, nxt
+            if abs(a - b) <= cfg.sub_tolerance * max(a, b):
+                pair = (ym, _next_month(ym))
                 break
         if pair is None:
             continue
@@ -225,7 +234,7 @@ _FEE_CATEGORIES = {fold(c) for c in (
 
 def rule_fees(conn, today: date, cfg: VigiaConfig, since: date | None) -> list[Candidate]:
     out = []
-    for r in _spending_rows(conn, "v.amount_cents < 0"):
+    for r in _spending_rows(conn, "v.status = 'POSTED' AND v.amount_cents < 0"):
         if fold(r["category"]) not in _FEE_CATEGORIES:
             continue
         if since is not None and r["date"][:10] < since.isoformat():
@@ -242,7 +251,8 @@ _REFUND_EXCLUDED = sorted({fold("Transfer - Internal"), fold("Transfers")})
 
 def rule_refund_without_purchase(conn, today: date, cfg: VigiaConfig,
                                  since: date | None) -> list[Candidate]:
-    credits = [r for r in _spending_rows(conn, "v.amount_cents > 0 AND a.type = 'CREDIT'")
+    credits = [r for r in _spending_rows(
+                   conn, "v.status = 'POSTED' AND v.amount_cents > 0 AND a.type = 'CREDIT'")
                if fold(r["category"]) not in _REFUND_EXCLUDED]
     if not credits:
         return []

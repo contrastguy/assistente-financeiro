@@ -177,3 +177,13 @@ def test_rerun_bill_due_from_first_run_is_deduped(conn):
     second = run_vigia(conn, NOW, CFG)
     assert second.new == 0 and len(_outbox(conn)) == n_out
     assert conn.execute("SELECT count(*) FROM alerts WHERE rule = 'bill_due'").fetchone()[0] == 1
+
+
+def test_first_run_sends_connection_warning_too(conn):
+    """M1: na base inicial todo alerta de conexão sai (não só o urgente)."""
+    add_item(conn, level="AVISO", message="consentimento vence logo")
+    report = run_vigia(conn, NOW, CFG)
+    assert report.baseline is True and report.new == 1 and report.queued == 1
+    texts = [r["text"] for r in _outbox(conn)]
+    assert len(texts) == 2 and any("consentimento vence logo" in t for t in texts)
+    assert _statuses(conn) == ["queued"]

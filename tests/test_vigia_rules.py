@@ -251,3 +251,60 @@ def test_all_rules_order():
     assert [f.__name__ for f in rules.ALL_RULES] == [
         "rule_connection", "rule_bill_due", "rule_duplicate", "rule_outlier",
         "rule_new_subscription", "rule_fees", "rule_refund_without_purchase"]
+
+
+# --- I3: PENDING não é candidato (ao postar ganha outro id e re-alertaria) ---
+
+def test_outlier_ignores_pending_until_posted(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    _history(conn, acc)
+    add_tx(conn, acc, d(1), "TV NOVA", -35000, category="Shopping", status="PENDING")
+    assert rules.rule_outlier(conn, TODAY, CFG, None) == []
+    posted = add_tx(conn, acc, d(1), "TV NOVA", -35000, category="Shopping")
+    assert [c.key for c in rules.rule_outlier(conn, TODAY, CFG, None)] == [f"out:{posted}"]
+
+
+def test_fees_ignore_pending(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-11-02", "IOF", -123, category="Tax on financial operations",
+           status="PENDING")
+    assert rules.rule_fees(conn, TODAY, CFG, None) == []
+    posted = add_tx(conn, acc, "2026-11-02", "IOF", -123, category="Tax on financial operations")
+    assert [c.key for c in rules.rule_fees(conn, TODAY, CFG, None)] == [f"fee:{posted}"]
+
+
+def test_refund_ignores_pending_credit(conn):
+    add_item(conn)
+    card = add_account(conn, name="VISA", type="CREDIT")
+    add_tx(conn, card, d(1), "LOJA X", 5000, category="Shopping", status="PENDING")
+    assert rules.rule_refund_without_purchase(conn, TODAY, CFG, None) == []
+    posted = add_tx(conn, card, d(1), "LOJA X", 5000, category="Shopping")
+    assert [c.key for c in rules.rule_refund_without_purchase(conn, TODAY, CFG, None)] == [
+        f"ref:{posted}"]
+
+
+# --- I5: recorrência = exatamente uma cobrança por mês nos dois meses seguidos ---
+
+def test_frequent_merchant_is_not_recurrence(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    for month in ("2026-08", "2026-09", "2026-10"):
+        for day in (3, 9, 15, 21, 27):
+            add_tx(conn, acc, f"{month}-{day:02d}", "SUPERMERCADO BOM", -15000)
+    assert rules.recurrences(conn, TODAY, CFG) == []
+
+
+def test_recurrence_needs_single_charge_in_both_months(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-07-05", SPOT, -2190)
+    add_tx(conn, acc, "2026-08-05", SPOT, -2190)
+    add_tx(conn, acc, "2026-08-20", SPOT, -2190)  # duas em agosto: o par jul/ago não vale
+    assert rules.recurrences(conn, TODAY, CFG) == []
+    add_tx(conn, acc, "2026-09-05", SPOT, -2190)  # ago/set também não (agosto tem duas)
+    assert rules.recurrences(conn, TODAY, CFG) == []
+    add_tx(conn, acc, "2026-10-05", SPOT, -2190)  # set/out: uma em cada mês
+    (r,) = rules.recurrences(conn, TODAY, CFG)
+    assert r["first_pair"] == ("2026-09", "2026-10") and r["monthly_cents"] == 2190

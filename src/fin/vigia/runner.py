@@ -111,9 +111,10 @@ def run_vigia(conn: sqlite3.Connection, now_utc: datetime,
             _process_new(conn, c, now_utc, cfg, report)
         return report
 
-    # Base inicial: histórico vira baseline; conexão com erro e fatura vencendo são atuais.
+    # Base inicial: histórico vira baseline; conexão (erro, aviso, renovação) e fatura
+    # vencendo são estado atual e saem.
     for c in candidates:
-        if c.urgency == "urgent" or c.rule == "bill_due":
+        if c.urgency == "urgent" or c.rule in ("connection", "bill_due"):
             _process_new(conn, c, now_utc, cfg, report)
         else:
             _insert_alert(conn, c, 'baseline', now_utc)
