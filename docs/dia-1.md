@@ -135,3 +135,12 @@ pwsh scripts\register-tasks.ps1
 ```
 
 Cria a tarefa `fin-sync` (diária às 07:00 e no logon, roda depois se o PC estava desligado). Logs em `data\logs\sync-AAAA-MM-DD.log`, mantidos por 30 dias. Rodar de novo atualiza a tarefa; para remover: `pwsh scripts\register-tasks.ps1 -Unregister`. Teste manual: `Start-ScheduledTask fin-sync` e leia o log.
+
+## Resultado (10/11/2026)
+
+- Conexão pelo celular (no PC/Brave o Bradesco deu `Invalid request_uri not found`: link de autorização expirado ou reaproveitado).
+- Os dois items vêm pelo conector **MeuPluggy (id 200)**, não 603/823. Consentimento até 10/11/2027.
+- Saldo, limite e datas conferidos com os apps: ✔. Cartões vêm com final: ✔. PENDING aparece: ✔.
+- Investimentos: 0 nos dois bancos, e está certo. O Invest Fácil do Bradesco é aplicação automática do saldo da corrente (só aparecem os rendimentos, "RENTAB.INVEST FACILCRED", na corrente); a poupança (Poupa Fácil) vem como conta `SAVINGS_ACCOUNT`.
+- Pagamento de fatura pela corrente **não** vem como "Credit card payment": Bradesco usa "Credit card fees" ("GASTOS CARTAO DE CREDITO", "PROVISAO GASTO CART CRED") e Inter usa "Transfers" ("Pagamento Fatura", "Fatura cartão Inter"). Corrigido com 4 regras `fin regra add ... "Credit card payment"`; não dá para excluir as categorias inteiras (tarifa de cartão real e transferências de verdade cairiam junto).
+- Pendente: testar Connect Account depois do fim do trial (~25/11/2026).
