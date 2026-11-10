@@ -31,6 +31,12 @@ R$1,3–4,8 mil/mês. Grande parte do patrimônio está em corrente + poupança.
 5. **Fechamento mensal** (Relator + Analista): resumo e gráficos no Telegram todo dia 1.
 6. **Agentes também no Claude Code do PC** (subagentes do projeto), usando as mesmas
    ferramentas de leitura.
+7. **Analista com conhecimento de todas as classes de investimento** (decidido por
+   Matheus: "mesmo que eu não tenha agora, pretendo atuar com investimentos no
+   futuro"): base de conhecimento citada e datada + dados de mercado de cada classe.
+8. **Todas as simulações do design geral §6.5**, inclusive as que dependem de carteira —
+   estas ficam prontas e testadas com dados de exemplo e passam a valer sozinhas no dia
+   em que a Pluggy trouxer o primeiro investimento.
 
 **Sucesso:** num dia normal, no máximo uma mensagem (o resumo das 20h, se houver algo);
 Matheus cria e ajusta metas e orçamento só conversando; todo número que o bot mostra vem
@@ -41,10 +47,9 @@ do SQLite ou de fonte citada.
 - Leitor de Gmail (estava na fase 2 do design geral): **adiado**. Servia a notas e
   informes de investimento, que Matheus hoje não tem. *(chamada minha)*
 - Painel PWA (fase 3) — continua depois.
-- Funcionalidades de carteira de investimentos da seção 6.5 do design geral (raio-X,
-  renda variável/IR, backtest, rebalanceamento, Tesouro MaM): ficam para quando houver
-  carteira. Nesta fase entram só o **comparador de renda fixa** e as **metas**.
-- Mover dinheiro, recomendar "compre X" — continua fora (design geral §3).
+- Mover dinheiro, recomendar "compre X" — continua fora (design geral §3). O agente
+  explica, compara e simula; a decisão é de Matheus.
+- Integração com corretora (login, ordens) — continua fora.
 
 ## 4. Anti-objetivos (falha mesmo se funcionar)
 
@@ -77,7 +82,11 @@ do SQLite ou de fonte citada.
 | E1 | **Bot + Vigia:** bot com allowlist, comandos `/saldo /gastos /faturas /status /ajuda`, regras do Vigia, envio imediato/resumo diário/silêncio noturno, botão "Normal, não avisar mais" | Matheus recebe o primeiro resumo real |
 | E2 | **Conversa livre + escrita confirmada + Organizador:** pergunta livre via `claude -p`, propostas com botão Salvar/Cancelar, orçamento automático, `/orcamento`, alerta de estouro, regra de categoria pelo chat | Matheus ajusta um orçamento conversando |
 | E3 | **Calculista:** dados de mercado (CDI, Selic, IPCA, Focus, Tesouro), comparador de renda fixa, metas pelo chat, `/metas`, projeção com faixas | Matheus cria uma meta conversando e vê aporte/data |
+| E3 (cont.) | + simulador **"e se"** e **reserva de emergência** (§6.10) | Matheus pergunta "e se eu tirar X da poupança…" e recebe número + gráfico |
 | E4 | **Fechamento mensal:** Relator (gráficos locais) + Analista (texto via `claude -p`), todo dia 1 | Chega o fechamento de um mês real |
+| E5 | **Analista — conhecimento e mercado:** base de conhecimento de todas as classes (§6.9) + dados de mercado de cada classe (B3, fundos CVM, global, cripto) | Matheus pergunta sobre qualquer classe e a resposta cita regra datada e dado real |
+| E6 | **Simulações avançadas** (§6.10): Tesouro/marcação a mercado, backtest, aposentadoria/independência, renda variável (preço médio, DY, IR/DARF simulado), previdência PGBL×VGBL, crédito privado | Cada simulação responde pelo chat com premissas, fontes e gráfico |
+| E7 | **Carteira** (§6.11): raio-X, rebalanceamento, apoio à declaração de IR — prontos e testados com carteira de exemplo | Funciona com fixture; ativa sozinho quando surgir investimento real |
 
 Cada entrega é mergeável e útil sozinha. Se o dia 1/12 chegar antes da E4, não há
 fechamento de novembro — aceitável.
@@ -211,6 +220,80 @@ vai para o Telegram e é confirmada lá pelo mesmo botão — um único caminho 
 Para mexer no código ou no banco à mão, Matheus usa o Claude Code normal, não esses
 subagentes. *(chamada minha)*
 
+### 6.9 Analista — conhecimento de todas as classes (decidido por Matheus)
+
+**Base de conhecimento escrita no repositório** (arquivos de texto versionados,
+consultáveis pelas ferramentas de leitura). Cada regra traz **fonte oficial** (Receita,
+CVM, B3, BCB, Tesouro, FGC, ANBIMA) e **data da conferência**, porque regras tributárias
+mudam. O Analista usa a base como verdade e o conhecimento do modelo só como
+complemento; quando houver divergência, vale a base, e ele diz isso.
+
+Classes cobertas (lista aprovada por Matheus, "e se tiver mais, pode incluir"):
+
+| Classe | Conteúdo mínimo |
+|---|---|
+| Renda fixa bancária | CDB, RDB, LC, LCI, LCA, LIG, Letra Financeira, poupança; FGC (limites por instituição/CPF e teto global) |
+| Tesouro Direto | Selic, IPCA+, IPCA+ com juros semestrais, Prefixado (com e sem cupom), Renda+, Educa+; custódia B3; marcação a mercado; recompra |
+| Crédito privado | Debêntures comuns e incentivadas (Lei 12.431), CRI, CRA, CDCA; rating, risco de crédito, ausência de FGC |
+| Fundos | DI, renda fixa, crédito privado, multimercado, ações, cambial, FI-Infra, FIAGRO, previdenciários; come-cotas, taxa de administração/performance, prazos de resgate; regras da CVM 175 |
+| Bolsa | Ações, units, FIIs (tijolo × papel), ETFs de ações e de renda fixa, BDRs; proventos (dividendos, JCP), IR (isenção de R$20 mil/mês em ações, day trade, compensação de prejuízo, DARF) |
+| Derivativos | Opções, termo, mercado futuro — **só conhecimento e riscos**, sem simulação de estratégia alavancada *(chamada minha)* |
+| Internacional | ETFs/ações no exterior via conta lá fora, BDRs, câmbio, IR sobre ganho no exterior (regras vigentes), riscos cambiais |
+| Previdência | PGBL × VGBL, tabelas progressiva × regressiva, dedução de 12% da renda, portabilidade, taxas |
+| Cripto | ETFs de cripto na B3, cripto direto, custódia, IR e declaração |
+| Outros | COE, ouro (ETF/contrato), câmbio/dólar como reserva, consórcio, título de capitalização e seguro resgatável (explicar custo de oportunidade), crowdfunding/peer-to-peer |
+
+O builder pode incluir outra classe que surgir relevante; Matheus pediu cobertura total.
+
+**Dados de mercado por classe** (somente consulta, sem dado pessoal enviado):
+
+| Fonte | Para quê |
+|---|---|
+| BCB (SGS, Focus) | CDI, Selic, IPCA, TR, câmbio PTAX, expectativas |
+| Tesouro Direto | taxas e preços atuais e históricos |
+| brapi (MCP oficial / API) | cotações, histórico, proventos de ações, FIIs, ETFs, BDRs |
+| CVM dados abertos | informe diário de cotas de **todos os fundos** (rentabilidade, PL, cotistas) |
+| yfinance | índices e ativos globais, cripto |
+
+Tudo guardado no SQLite com data da coleta; o que não muda todo dia (ex.: histórico)
+é baixado sob demanda e cacheado.
+
+**Revisão periódica da base:** no fechamento mensal (E4), o Analista procura na web
+mudanças nas regras da base (ex.: tributação de LCI/LCA, IR de fundos, previdência) e,
+se achar, **avisa Matheus** e propõe a atualização — não reescreve a base sozinho.
+
+### 6.10 Simulações (Calculista; todas do design geral §6.5)
+
+Todo cálculo em Python testado; resposta sempre com premissas, fontes, data dos dados
+e, quando a simulação usa histórico, o rótulo "histórico, não previsão".
+
+| Simulação | Entrega |
+|---|---|
+| Comparador de renda fixa (retorno líquido) | E3 |
+| Metas: aporte necessário e data provável, Monte Carlo | E3 |
+| "E se" (cortar gasto X, mover saldo Y, aportar Z → quanto em 5/10/20 anos, em reais de hoje) | E3 |
+| Reserva de emergência (meses de custo de vida real cobertos, liquidez) | E3 |
+| Tesouro / marcação a mercado (ganho ou perda ao vender antes, por variação de juros; duration) | E6 |
+| Backtest (aporte mensal em ativo/índice vs. CDI no passado) | E6 |
+| Aposentadoria / independência (patrimônio para renda X, taxa de retirada, cenários) | E6 |
+| Renda variável (preço médio, DY histórico, IR/DARF simulado, compensação de prejuízo) | E6 |
+| Previdência PGBL × VGBL para o caso de Matheus (dedução, tabela, prazo) | E6 |
+| Crédito privado (debênture incentivada vs. CDB equivalente, gross-up do isento) | E6 |
+| Comparador de fundos (fundo vs. CDI e vs. Tesouro, líquido de taxas e come-cotas, a partir do informe da CVM) | E6 |
+
+### 6.11 Carteira (E7 — pronta antes de existir)
+
+Raio-X (rentabilidade XIRR/TWR vs. CDI, IPCA, Ibovespa, IFIX; concentração por classe,
+emissor e vencimento; liquidez D+0/D+30/vencimento; **exposição ao FGC**),
+rebalanceamento (Matheus define a alocação alvo pelo chat, com confirmação; o Calculista
+calcula quanto aportar em cada classe) e apoio à declaração de IR (posições em 31/12,
+rendimentos isentos/tributáveis).
+
+Construídos e testados contra **carteira de exemplo** (fixtures com cada tipo de
+investimento que a Pluggy pode trazer). Enquanto não há investimento real, os comandos
+respondem "ainda não há carteira" e o fechamento omite essas seções; quando a coleta
+trouxer o primeiro investimento, passam a valer sem mudança de código.
+
 ## 7. Segurança (além do design geral §7)
 
 - Allowlist do `chat_id`; token só no `.env`; nunca em log.
@@ -234,5 +317,9 @@ estabelecimento"; limite de uso da conversa livre; roteiro manual de criação d
 - Quanto do limite do plano Claude cada pergunta livre consome — medir na E2.
 - Qualidade da categoria da Pluggy para "assinatura": a regra de assinatura nova depende
   de reconhecer o mesmo estabelecimento em descrições que variam.
-- Bibliotecas de mercado (python-bcb, tesouro_direto_br) podem ter mudado de API; o
-  builder confirma antes de depender delas.
+- Bibliotecas e fontes de mercado (python-bcb, tesouro_direto_br, brapi, CVM dados
+  abertos, yfinance) podem ter mudado de API ou de limite gratuito; o builder confirma
+  antes de depender delas. yfinance é não oficial e pode quebrar.
+- Regras tributárias em discussão no momento da escrita (ex.: tributação de títulos
+  isentos, IR de investimentos no exterior): a base registra a regra **vigente na data**
+  e a revisão mensal (§6.9) pega mudanças.
