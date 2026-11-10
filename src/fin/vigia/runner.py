@@ -65,14 +65,18 @@ def _inventory_text(items: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _insert_alert(conn: sqlite3.Connection, c: Candidate, status: str,
+                  now_utc: datetime) -> sqlite3.Cursor:
+    return conn.execute(
+        "INSERT OR IGNORE INTO alerts(key, rule, target, urgency, text, status, silenceable,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (c.key, c.rule, c.target, c.urgency, c.text, status, int(c.silenceable), _iso(now_utc)))
+
+
 def _process_new(conn: sqlite3.Connection, c: Candidate, now_utc: datetime,
                  cfg: VigiaConfig, report: VigiaReport) -> None:
     """Grava um candidato novo (key inédita) já com o destino certo."""
-    now = _iso(now_utc)
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO alerts(key, rule, target, urgency, text, status, silenceable,"
-        " created_at) VALUES (?, ?, ?, ?, ?, 'pending_digest', ?, ?)",
-        (c.key, c.rule, c.target, c.urgency, c.text, int(c.silenceable), now))
+    cur = _insert_alert(conn, c, 'pending_digest', now_utc)
     if cur.rowcount == 0:
         return
     alert_id = cur.lastrowid
@@ -112,10 +116,7 @@ def run_vigia(conn: sqlite3.Connection, now_utc: datetime,
         if c.urgency == "urgent" or c.rule == "bill_due":
             _process_new(conn, c, now_utc, cfg, report)
         else:
-            conn.execute(
-                "INSERT OR IGNORE INTO alerts(key, rule, target, urgency, text, status,"
-                " silenceable, created_at) VALUES (?, ?, ?, ?, ?, 'baseline', ?, ?)",
-                (c.key, c.rule, c.target, c.urgency, c.text, int(c.silenceable), _iso(now_utc)))
+            _insert_alert(conn, c, 'baseline', now_utc)
     cutoff = (today - timedelta(days=_INVENTORY_DAYS)).isoformat()
     items = [r for r in recurrences(conn, today, cfg) if r["last_date"][:10] >= cutoff]
     _enqueue(conn, _inventory_text(items), None, schedule_time(now_utc, "immediate", cfg),

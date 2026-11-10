@@ -137,3 +137,43 @@ def test_schedule_time():
     assert schedule_time(night, "urgent", CFG) == night
     assert schedule_time(night, "immediate", CFG) == datetime(
         2026, 11, 10, 10, 0, tzinfo=timezone.utc)  # 07:00 local do mesmo dia
+
+
+def _assert_rerun_is_noop(conn):
+    first = run_vigia(conn, NOW, CFG)
+    n_out = len(_outbox(conn))
+    n_alerts = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
+    second = run_vigia(conn, NOW, CFG)
+    assert second.new == 0 and second.queued == 0
+    assert len(_outbox(conn)) == n_out
+    assert conn.execute("SELECT count(*) FROM alerts").fetchone()[0] == n_alerts
+    return first
+
+
+def test_rerun_redetected_outlier_is_deduped(conn):
+    acc = _seed_history(conn)
+    run_vigia(conn, NOW, CFG)  # base
+    add_tx(conn, acc, d(1), "TV NOVA", -150000, category="Shopping")  # recente: reentra no since
+    first = _assert_rerun_is_noop(conn)
+    assert first.new == 1 and first.queued == 1
+
+
+def test_rerun_persistent_connection_error_is_deduped(conn):
+    add_item(conn, level="ERRO", message="login falhou")
+    run_vigia(conn, NOW, CFG)  # base (urgent entra como novo)
+    first = _assert_rerun_is_noop(conn)
+    assert first.new == 0  # já registrado na base: mesma key no mesmo dia
+    # e o alerta existe uma única vez
+    assert conn.execute("SELECT count(*) FROM alerts WHERE rule = 'connection'").fetchone()[0] == 1
+
+
+def test_rerun_bill_due_from_first_run_is_deduped(conn):
+    add_item(conn)
+    acc = add_account(conn, type="CREDIT", subtype="CREDIT_CARD")
+    add_bill(conn, acc, "2026-11-11", 50000)
+    first = run_vigia(conn, NOW, CFG)
+    assert first.baseline and first.new == 1
+    n_out = len(_outbox(conn))
+    second = run_vigia(conn, NOW, CFG)
+    assert second.new == 0 and len(_outbox(conn)) == n_out
+    assert conn.execute("SELECT count(*) FROM alerts WHERE rule = 'bill_due'").fetchone()[0] == 1
