@@ -162,3 +162,92 @@ def test_since_limits_scan(conn):
     since = TODAY - timedelta(days=40)
     assert rules.rule_outlier(conn, TODAY, CFG, since) == []
     assert len(rules.rule_outlier(conn, TODAY, CFG, None)) == 1
+
+
+SPOT = "EBN SPOTIFY CURITIBA BRA"
+
+
+def test_recurrence_two_consecutive_months(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-09-05", SPOT, -2190)
+    add_tx(conn, acc, "2026-10-05", SPOT, -2190)
+    (r,) = rules.recurrences(conn, TODAY, CFG)
+    assert r["monthly_cents"] == 2190 and r["merchant"] == "ebn spotify curitiba bra"
+    assert r["first_pair"] == ("2026-09", "2026-10") and r["last_date"][:10] == "2026-10-05"
+    assert r["annual_cents"] == 4380 and r["label"] == SPOT
+
+
+def test_recurrence_negatives(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-08-05", "A LOJA", -2190)
+    add_tx(conn, acc, "2026-10-05", "A LOJA", -2190)
+    add_tx(conn, acc, "2026-09-05", "B LOJA", -2190)
+    add_tx(conn, acc, "2026-10-05", "B LOJA", -3000)
+    assert rules.recurrences(conn, TODAY, CFG) == []
+
+
+def test_recurrences_sorted_by_annual_cost(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    for m in ("2026-09-05", "2026-10-05"):
+        add_tx(conn, acc, m, "BARATA", -1000)
+        add_tx(conn, acc, m, "CARA", -9000)
+    assert [r["merchant"] for r in rules.recurrences(conn, TODAY, CFG)] == ["cara", "barata"]
+
+
+def test_new_subscription_since(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-09-05", SPOT, -2190)
+    add_tx(conn, acc, "2026-10-05", SPOT, -2190)
+    assert rules.rule_new_subscription(conn, TODAY, CFG, date(2026, 10, 6)) == []
+    (c,) = rules.rule_new_subscription(conn, TODAY, CFG, date(2026, 10, 5))
+    assert c.key == "sub:ebn spotify curitiba bra" and c.urgency == "digest"
+    assert c.target == "merchant:ebn spotify curitiba bra"
+    assert c.text == f"🆕 Assinatura nova? {SPOT} ~R$ 21,90/mês"
+    assert len(rules.rule_new_subscription(conn, TODAY, CFG, None)) == 1
+
+
+def test_fees_and_iof(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    t = add_tx(conn, acc, "2026-11-02", "IOF S/ TRANS INTER REAIS", -123,
+               category="Tax on financial operations")
+    add_tx(conn, acc, "2026-11-02", "MERCADO", -5000, category="Groceries")
+    (c,) = rules.rule_fees(conn, TODAY, CFG, None)
+    assert c.key == f"fee:{t}" and c.urgency == "digest"
+    assert c.target == "category:Tax on financial operations"
+    assert c.text == "🏦 Tarifa/juros/IOF: IOF S/ TRANS INTER REAIS R$ 1,23 (Conta, 02/11)"
+    assert rules.rule_fees(conn, TODAY, CFG, date(2026, 11, 3)) == []
+
+
+def test_refund_without_purchase(conn):
+    add_item(conn)
+    card = add_account(conn, name="VISA", type="CREDIT")
+    r1 = add_tx(conn, card, d(1), "LOJA X", 5000, category="Shopping")
+    add_tx(conn, card, d(1), "PAGTO DEBITO AUTOMATICO", 5000, category="Transfer - Internal")
+    (c,) = rules.rule_refund_without_purchase(conn, TODAY, CFG, None)
+    assert c.key == f"ref:{r1}" and c.urgency == "digest" and c.target == "merchant:loja x"
+    assert c.text == (f"↩️ Crédito sem compra correspondente: LOJA X R$ 50,00 (VISA, "
+                      f"{(TODAY - timedelta(days=1)).strftime('%d/%m')})")
+    add_tx(conn, card, d(11), "LOJA X", -5000, category="Shopping")
+    assert rules.rule_refund_without_purchase(conn, TODAY, CFG, None) == []
+
+
+def test_hostile_description_is_plain_and_short(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    _history(conn, acc)
+    add_tx(conn, acc, d(1), "<b>OI</b> *x*\n" + "A" * 300, -35000, category="Shopping")
+    (c,) = rules.rule_outlier(conn, TODAY, CFG, None)
+    assert "<b>OI</b> *x*" in c.text and "\n" not in c.text
+    desc = c.text.split("Gasto acima do normal: ", 1)[1].split(" R$ ", 1)[0]
+    assert len(desc) <= 80
+
+
+def test_all_rules_order():
+    assert [f.__name__ for f in rules.ALL_RULES] == [
+        "rule_connection", "rule_bill_due", "rule_duplicate", "rule_outlier",
+        "rule_new_subscription", "rule_fees", "rule_refund_without_purchase"]

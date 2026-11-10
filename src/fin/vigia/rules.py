@@ -156,3 +156,114 @@ def rule_outlier(conn, today: date, cfg: VigiaConfig, since: date | None) -> lis
                 f" Normal nessa categoria: ~{format_brl(median)}"))
     out.sort(key=lambda c: c.key)
     return out
+
+
+def _month_key(iso: str) -> str:
+    return iso[:7]
+
+
+def _next_month(ym: str) -> str:
+    y, m = int(ym[:4]), int(ym[5:7])
+    return f"{y + 1}-01" if m == 12 else f"{y}-{m + 1:02d}"
+
+
+def recurrences(conn, today: date, cfg: VigiaConfig) -> list[dict]:
+    """Estabelecimentos com cobrança em dois meses-calendário consecutivos de valor parecido."""
+    rows = _spending_rows(
+        conn, "v.amount_cents < 0"
+              " AND (v.total_installments IS NULL OR v.total_installments <= 1)")
+    by_key: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        key = merchant_key(r["description"])
+        if key:
+            by_key.setdefault(key, []).append(r)
+    cutoff = (today - timedelta(days=365)).isoformat()
+    out = []
+    for key, txs in by_key.items():
+        by_month: dict[str, list[int]] = {}
+        for t in txs:
+            by_month.setdefault(_month_key(t["date"]), []).append(abs(t["amount_cents"]))
+        pair = None
+        for ym in sorted(by_month):
+            nxt = _next_month(ym)
+            if nxt in by_month and any(
+                    abs(a - b) <= cfg.sub_tolerance * max(a, b)
+                    for a in by_month[ym] for b in by_month[nxt]):
+                pair = (ym, nxt)
+                break
+        if pair is None:
+            continue
+        last = txs[-1]  # _spending_rows ordena por data, id
+        out.append({
+            "merchant": key,
+            "label": short_desc(last["description"]),
+            "monthly_cents": int(statistics.median(abs(t["amount_cents"]) for t in txs[-3:])),
+            "annual_cents": sum(abs(t["amount_cents"]) for t in txs if t["date"][:10] >= cutoff),
+            "last_date": last["date"],
+            "first_pair": pair,
+        })
+    out.sort(key=lambda r: (-r["annual_cents"], r["merchant"]))
+    return out
+
+
+def rule_new_subscription(conn, today: date, cfg: VigiaConfig,
+                          since: date | None) -> list[Candidate]:
+    out = []
+    for r in recurrences(conn, today, cfg):
+        if since is not None and r["last_date"][:10] < since.isoformat():
+            continue
+        out.append(Candidate(
+            f"sub:{r['merchant']}", "subscription", f"merchant:{r['merchant']}", "digest",
+            f"🆕 Assinatura nova? {r['label']} ~{format_brl(r['monthly_cents'])}/mês"))
+    return out
+
+
+_FEE_CATEGORIES = {fold(c) for c in (
+    "Bank fees", "Late payment and overdraft costs", "Interests charged",
+    "Tax on financial operations")}
+
+
+def rule_fees(conn, today: date, cfg: VigiaConfig, since: date | None) -> list[Candidate]:
+    out = []
+    for r in _spending_rows(conn, "v.amount_cents < 0"):
+        if fold(r["category"]) not in _FEE_CATEGORIES:
+            continue
+        if since is not None and r["date"][:10] < since.isoformat():
+            continue
+        out.append(Candidate(
+            f"fee:{r['id']}", "fee", f"category:{r['category']}", "digest",
+            f"🏦 Tarifa/juros/IOF: {short_desc(r['description'])}"
+            f" {format_brl(abs(r['amount_cents']))} ({r['account_name']}, {_ddmm(r['date'])})"))
+    return out
+
+
+_REFUND_EXCLUDED = sorted({fold("Transfer - Internal"), fold("Transfers")})
+
+
+def rule_refund_without_purchase(conn, today: date, cfg: VigiaConfig,
+                                 since: date | None) -> list[Candidate]:
+    credits = [r for r in _spending_rows(conn, "v.amount_cents > 0 AND a.type = 'CREDIT'")
+               if fold(r["category"]) not in _REFUND_EXCLUDED]
+    if not credits:
+        return []
+    purchases = _spending_rows(conn, "v.amount_cents < 0")
+    out = []
+    for c in credits:
+        if since is not None and c["date"][:10] < since.isoformat():
+            continue
+        key = merchant_key(c["description"])
+        day = date.fromisoformat(c["date"][:10])
+        lo = (day - timedelta(days=90)).isoformat()
+        if any(p["account_id"] == c["account_id"] and p["amount_cents"] == -c["amount_cents"]
+               and lo <= p["date"][:10] <= c["date"][:10]
+               and merchant_key(p["description"]) == key for p in purchases):
+            continue
+        out.append(Candidate(
+            f"ref:{c['id']}", "refund", f"merchant:{key}", "digest",
+            f"↩️ Crédito sem compra correspondente: {short_desc(c['description'])}"
+            f" {format_brl(c['amount_cents'])} ({c['account_name']}, {_ddmm(c['date'])})"))
+    return out
+
+
+ALL_RULES: tuple = (rule_connection, rule_bill_due, rule_duplicate, rule_outlier,
+                    rule_new_subscription, rule_fees, rule_refund_without_purchase)
