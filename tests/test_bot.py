@@ -1,8 +1,12 @@
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from fin.config import TelegramSettings
+from fin.db import connect, migrate
 from fin.telegram import bot
 from fin.telegram.bot import bot_iteration, run_bot
 from fin.telegram.client import TelegramError
@@ -20,7 +24,7 @@ class FakeClient:
     def get_updates(self, offset, timeout=25):
         self.offsets.append(offset)
         item = self.batches.pop(0) if self.batches else []
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             raise item
         return item
 
@@ -52,7 +56,7 @@ def test_iteration_handles_updates_and_advances_offset(conn):
 def test_iteration_skips_poison_update(conn, monkeypatch, caplog):
     seen = []
 
-    def fake_handle(conn, client, chat_id, update, today, now_utc):
+    def fake_handle(conn, client, chat_id, update, today, now_utc, commit=None):
         if update["update_id"] == 10:
             raise RuntimeError("boom")
         seen.append(update["update_id"])
@@ -94,3 +98,170 @@ def test_run_bot_uses_retry_after(tmp_path):
     sleeps = []
     run_bot(settings, client=c, clock=lambda: NOW, sleep=sleeps.append, max_iterations=2)
     assert sleeps == [42]
+
+
+# --- C1: lock do SQLite segurado pelo fin sync ---
+
+def _seed_db(path, texts=()):
+    seed = connect(path)
+    migrate(seed)
+    for t in texts:
+        seed.execute(
+            "INSERT INTO outbox(text, buttons_json, not_before, created_at) VALUES (?,?,?,?)",
+            (t, None, "2026-11-10T00:00:00+00:00", "2026-11-10T00:00:00+00:00"))
+    seed.commit()
+    return seed
+
+
+def _locker(path):
+    """Segunda conexão que faz o papel do fin sync segurando o lock de escrita."""
+    return sqlite3.connect(path, isolation_level=None)
+
+
+def _release_on_sleep(lock, sleeps):
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if lock.in_transaction:
+            lock.execute("ROLLBACK")
+    return sleep
+
+
+def test_run_bot_sets_long_busy_timeout(tmp_path, monkeypatch):
+    seen = []
+    real_connect = bot.connect
+
+    def spy_connect(path):
+        c = real_connect(path)
+        seen.append(c)
+        return c
+
+    class Probe(FakeClient):
+        def get_updates(self, offset, timeout=25):
+            self.timeout_ms = seen[0].execute("PRAGMA busy_timeout").fetchone()[0]
+            return super().get_updates(offset, timeout)
+
+    monkeypatch.setattr(bot, "connect", spy_connect)
+    c = Probe()
+    run_bot(TelegramSettings(TOKEN, 7, Path(tmp_path / "bot.db")), client=c,
+            clock=lambda: NOW, sleep=lambda s: None, max_iterations=1)
+    assert c.timeout_ms == 300000
+
+
+def test_run_bot_survives_lock_at_startup(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "bot.db"
+    _seed_db(path).close()
+    monkeypatch.setattr(bot, "_BUSY_TIMEOUT_MS", 50)
+    lock = _locker(path)
+    lock.execute("BEGIN IMMEDIATE")
+    sleeps = []
+    c = FakeClient([[upd(10)]])
+    with caplog.at_level(logging.ERROR, logger="fin.bot"):
+        run_bot(TelegramSettings(TOKEN, 7, path), client=c, clock=lambda: NOW,
+                sleep=_release_on_sleep(lock, sleeps), max_iterations=2)
+    lock.close()
+    assert sleeps == [5]
+    assert "OperationalError" in caplog.text and TOKEN not in caplog.text
+    assert len(c.sent) == 1
+
+
+def test_run_bot_survives_lock_mid_flush_without_resending(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "bot.db"
+    seed = _seed_db(path, ["um", "dois"])
+    monkeypatch.setattr(bot, "_BUSY_TIMEOUT_MS", 50)
+    lock = _locker(path)
+
+    class SyncStartsMidFlush(FakeClient):
+        def send_message(self, chat_id, text, buttons=None):
+            if text == "dois" and "dois" not in self.sent:
+                # "um" já saiu: o sent_at dele tem que estar gravado antes do próximo envio
+                assert seed.execute(
+                    "SELECT sent_at FROM outbox WHERE text = 'um'").fetchone()[0] is not None
+                lock.execute("BEGIN IMMEDIATE")  # o sync pega o lock no meio da entrega
+            return super().send_message(chat_id, text, buttons)
+
+    sleeps = []
+    c = SyncStartsMidFlush()
+    with caplog.at_level(logging.ERROR, logger="fin.bot"):
+        run_bot(TelegramSettings(TOKEN, 7, path), client=c, clock=lambda: NOW,
+                sleep=_release_on_sleep(lock, sleeps), max_iterations=2)
+    lock.close()
+    assert c.sent == ["um", "dois", "dois"]  # "um" nunca é reenviado
+    assert sleeps == [5]
+    assert "OperationalError" in caplog.text
+    assert [r[0] is not None for r in seed.execute("SELECT sent_at FROM outbox")] == [True, True]
+    seed.close()
+
+
+def test_run_bot_survives_unexpected_error(tmp_path, caplog):
+    c = FakeClient([RuntimeError("conteudo-secreto"), []])
+    sleeps = []
+    with caplog.at_level(logging.ERROR, logger="fin.bot"):
+        run_bot(TelegramSettings(TOKEN, 7, Path(tmp_path / "bot.db")), client=c,
+                clock=lambda: NOW, sleep=sleeps.append, max_iterations=2)
+    assert sleeps == [5]
+    assert "RuntimeError" in caplog.text and "conteudo-secreto" not in caplog.text
+
+
+def test_run_bot_keyboard_interrupt_propagates(tmp_path):
+    c = FakeClient([KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        run_bot(TelegramSettings(TOKEN, 7, Path(tmp_path / "bot.db")), client=c,
+                clock=lambda: NOW, sleep=lambda s: None, max_iterations=3)
+
+
+def cb_upd(n, alert_id):
+    return {"update_id": n, "callback_query": {
+        "id": "cb1", "data": f"sup:{alert_id}", "message": {"chat": {"id": 7}, "message_id": 9}}}
+
+
+def _alert(conn, status="queued"):
+    cur = conn.execute(
+        "INSERT INTO alerts(key, rule, target, urgency, text, status, silenceable, created_at)"
+        f" VALUES ('k', 'outlier', 'category:X', 'digest', 'x', '{status}', 1,"
+        " '2026-11-10T09:00:00+00:00')")
+    return cur.lastrowid
+
+
+def test_iteration_never_holds_write_during_http(conn):
+    aid = _alert(conn, status="pending_digest")
+    conn.execute(
+        "INSERT INTO outbox(text, buttons_json, not_before, created_at) VALUES (?,?,?,?)",
+        ("aviso", None, "2026-11-10T00:00:00+00:00", "2026-11-10T00:00:00+00:00"))
+    conn.commit()
+
+    class Strict(FakeClient):
+        def get_updates(self, offset, timeout=25):
+            assert not conn.in_transaction
+            return super().get_updates(offset, timeout)
+
+        def send_message(self, chat_id, text, buttons=None):
+            assert not conn.in_transaction
+            return super().send_message(chat_id, text, buttons)
+
+        def answer_callback(self, callback_id, text):
+            assert not conn.in_transaction
+
+    c = Strict([[cb_upd(5, aid), upd(6)]])
+    evening = datetime(2026, 11, 10, 23, 30, tzinfo=timezone.utc)  # 20:30 em São Paulo
+    bot_iteration(conn, c, 7, evening)
+    assert len(c.sent) == 3  # resposta do /ajuda, "aviso" e o resumo
+    assert conn.execute("SELECT count(*) FROM alert_suppressions").fetchone()[0] == 1
+    assert offset(conn) == "7"
+
+
+# --- I4: falha no answer_callback não desfaz o silêncio ---
+
+def test_suppression_kept_when_answer_callback_fails(conn, caplog):
+    aid = _alert(conn)
+    conn.commit()
+
+    class Failing(FakeClient):
+        def answer_callback(self, callback_id, text):
+            raise TelegramError("answerCallbackQuery", 400, "query is too old")
+
+    with caplog.at_level(logging.WARNING):
+        bot_iteration(conn, Failing([[cb_upd(5, aid)]]), 7, NOW)
+    assert [tuple(r) for r in conn.execute("SELECT rule, target FROM alert_suppressions")] == [
+        ("outlier", "category:X")]
+    assert "descartado" not in caplog.text
+    assert "TelegramError" in caplog.text and TOKEN not in caplog.text

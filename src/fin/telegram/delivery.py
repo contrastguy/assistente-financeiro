@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 
 from fin.telegram.client import TelegramError
@@ -80,8 +81,17 @@ def build_digest(conn: sqlite3.Connection, now_utc: datetime, cfg: VigiaConfig) 
     return outbox_id
 
 
-def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime) -> int:
-    """Envia as linhas devidas, em ordem de id; devolve quantas saíram. Não faz commit.
+def _no_commit() -> None:
+    pass
+
+
+def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime,
+                 commit: Callable[[], None] = _no_commit) -> int:
+    """Envia as linhas devidas, em ordem de id; devolve quantas saíram.
+
+    Não faz commit por conta própria: chama `commit` (o laço do bot passa conn.commit) logo
+    depois de marcar cada linha como enviada ou registrar a falha, para nenhuma escrita ficar
+    pendente durante o próximo envio e uma linha já entregue não sair de novo.
 
     Texto acima do limite vai em várias mensagens, botões só na última, e
     telegram_message_id guarda o id da última parte. Se o envio falha no meio, registra o erro
@@ -103,8 +113,10 @@ def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: dateti
         except TelegramError as err:
             conn.execute("UPDATE outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
                          (str(err), row_id))
+            commit()
             break
         conn.execute("UPDATE outbox SET sent_at = ?, telegram_message_id = ? WHERE id = ?",
                      (_iso(now_utc), message_id, row_id))
+        commit()
         sent += 1
     return sent

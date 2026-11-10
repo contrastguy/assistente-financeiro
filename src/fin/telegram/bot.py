@@ -1,7 +1,9 @@
 """Laço do bot: long polling, handlers, resumo diário e entrega da outbox."""
 from __future__ import annotations
 
+import contextlib
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -19,6 +21,8 @@ log = logging.getLogger("fin.bot")
 _OFFSET_KEY = "telegram_offset"
 _BACKOFF_MIN = 5
 _BACKOFF_MAX = 300
+# 5 min: o fin sync segura o lock de escrita durante as chamadas à Pluggy (o padrão é 5 s)
+_BUSY_TIMEOUT_MS = 300_000
 
 
 def _utc_now() -> datetime:
@@ -42,20 +46,23 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
 
     Update com erro inesperado é descartado (rollback) e pulado: o offset avança mesmo assim,
     para não travar o bot. `TelegramError` do get_updates propaga para o laço.
+    Nenhuma escrita fica pendente durante chamada HTTP: commit antes de cada uma.
     """
     today = now_utc.astimezone(_TZ).date()
+    conn.commit()
     updates = client.get_updates(_read_offset(conn), poll_timeout)
     for update in updates:
         update_id = update["update_id"]
         try:
-            handle_update(conn, client, chat_id, update, today, now_utc)
+            handle_update(conn, client, chat_id, update, today, now_utc, conn.commit)
         except Exception as exc:  # noqa: BLE001 - log só com tipo e id, nunca o conteúdo
             conn.rollback()
             log.error("update %s descartado: %s", update_id, type(exc).__name__)
         _write_offset(conn, update_id + 1)
         conn.commit()
     build_digest(conn, now_utc, cfg)
-    flush_outbox(conn, client, chat_id, now_utc)
+    conn.commit()
+    flush_outbox(conn, client, chat_id, now_utc, conn.commit)
     conn.commit()
 
 
@@ -63,26 +70,40 @@ def run_bot(settings: TelegramSettings, client=None,
             clock: Callable[[], datetime] = _utc_now,
             sleep: Callable[[float], None] = time.sleep,
             max_iterations: int | None = None) -> None:
-    """Laço infinito (ou `max_iterations` rodadas). Erro da API: log sem token e backoff."""
+    """Laço infinito (ou `max_iterations` rodadas).
+
+    Qualquer erro de uma rodada (API do Telegram, SQLite travado pelo sync, inesperado) vira
+    rollback, log sem token nem conteúdo e backoff; o laço segue. Ctrl+C (KeyboardInterrupt)
+    encerra. A migração roda dentro do laço para sobreviver a um lock já no logon.
+    """
     logging.getLogger("httpx").setLevel(logging.WARNING)  # a URL do httpx contém o token
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     client = client or TelegramClient(settings.token)
     conn = connect(settings.db_path)
     try:
-        migrate(conn)
+        conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
+        migrated = False
         backoff = _BACKOFF_MIN
         done = 0
         while max_iterations is None or done < max_iterations:
             done += 1
             try:
+                if not migrated:
+                    migrate(conn)
+                    migrated = True
                 bot_iteration(conn, client, settings.chat_id, clock())
-            except TelegramError as err:
-                conn.rollback()
+            except TelegramError as err:  # o texto do TelegramError não tem token
                 wait = err.retry_after or backoff
                 log.error("erro do Telegram (%s); nova tentativa em %ss", err, wait)
-                sleep(wait)
-                backoff = min(backoff * 2, _BACKOFF_MAX)
+            except Exception as exc:  # noqa: BLE001 - só o tipo: a mensagem pode ter conteúdo
+                wait = backoff
+                log.error("erro na rodada (%s); nova tentativa em %ss", type(exc).__name__, wait)
             else:
                 backoff = _BACKOFF_MIN
+                continue
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            sleep(wait)
+            backoff = min(backoff * 2, _BACKOFF_MAX)
     finally:
         conn.close()

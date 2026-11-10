@@ -4,14 +4,19 @@ Sem commit aqui: quem commita é o laço do bot.
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
+from collections.abc import Callable
 from datetime import date, datetime
 
 from fin import queries
 from fin.cli import _MONTH_RE
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
+from fin.telegram.client import TelegramError
 from fin.vigia.rules import item_accounts_label
+
+log = logging.getLogger("fin.handlers")
 
 AJUDA = (
     "Comandos:\n"
@@ -101,9 +106,18 @@ def _suppress(conn: sqlite3.Connection, data: str, now_utc: datetime) -> str:
     return "Ok, não aviso mais sobre isso."
 
 
+def _no_commit() -> None:
+    pass
+
+
 def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
-                  today: date, now_utc: datetime) -> None:
-    """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado."""
+                  today: date, now_utc: datetime,
+                  commit: Callable[[], None] = _no_commit) -> None:
+    """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado.
+
+    `commit` (o laço do bot passa conn.commit) é chamado depois de gravar o silêncio e antes
+    da chamada HTTP, para nenhuma escrita ficar pendente durante a rede.
+    """
     message = update.get("message")
     if message is not None:
         if message.get("chat", {}).get("id") != chat_id:
@@ -121,4 +135,11 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
             return
         data = query.get("data") or ""
         if data.startswith("sup:"):
-            client.answer_callback(query["id"], _suppress(conn, data, now_utc))
+            reply = _suppress(conn, data, now_utc)
+            commit()
+            try:
+                client.answer_callback(query["id"], reply)
+            except TelegramError as err:
+                # o silêncio já vale; só a confirmação no Telegram falhou (sem texto, sem token)
+                log.warning("answerCallbackQuery falhou (%s status=%s); silêncio mantido",
+                            type(err).__name__, err.status)
