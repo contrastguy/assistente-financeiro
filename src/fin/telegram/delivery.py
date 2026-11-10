@@ -1,7 +1,11 @@
-"""Entrega: fila (outbox), horário de silêncio, resumo diário e quebra de texto. Não faz commit."""
+"""Entrega: fila (outbox), horário de silêncio, resumo diário e quebra de texto.
+
+Commit só pelo callable que o laço do bot passa ao flush_outbox.
+"""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
@@ -10,8 +14,17 @@ from fin.telegram.client import TelegramError
 from fin.vigia.config import VigiaConfig
 from fin.vigia.runner import _TZ, _iso
 
+log = logging.getLogger("fin.delivery")
+
 _LIMIT = 4000
 _ROW = 8
+_MAX_BUTTONS = 100  # limite do teclado inline do Telegram
+_MAX_ATTEMPTS = 5  # erro permanente nessa tentativa tira a linha da fila (fila morta)
+
+
+def _transient(err: TelegramError) -> bool:
+    """Sem resposta, 429 ou 5xx: vale tentar de novo depois, na mesma ordem."""
+    return err.status is None or err.status == 429 or err.status >= 500
 
 
 def split_text(text: str, limit: int = _LIMIT) -> list[str]:
@@ -65,9 +78,11 @@ def build_digest(conn: sqlite3.Connection, now_utc: datetime, cfg: VigiaConfig) 
     local = now_utc.astimezone(_TZ)
     lines = [f"📋 Resumo do dia {local:%d/%m}: {n} {'item' if n == 1 else 'itens'}"]
     buttons: list[list[list[str]]] = []
+    count = 0
     for i, (alert_id, text, silenceable, _) in enumerate(rows, 1):
         lines.append(f"{i}. {text}")
-        if silenceable:
+        if silenceable and count < _MAX_BUTTONS:  # além de 100 o item fica só no texto
+            count += 1
             if not buttons or len(buttons[-1]) >= _ROW:
                 buttons.append([])
             buttons[-1].append([f"🔕 {i}", f"sup:{alert_id}"])
@@ -95,11 +110,16 @@ def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: dateti
 
     Texto acima do limite vai em várias mensagens, botões só na última, e
     telegram_message_id guarda o id da última parte. Se o envio falha no meio, registra o erro
-    e para a rodada; na próxima a linha inteira é reenviada (partes já entregues podem repetir).
+    (attempts, last_error e log ERROR) e para a rodada; na próxima a linha inteira é reenviada
+    (partes já entregues podem repetir).
+
+    Fila morta: erro permanente (4xx que não é 429) na 5ª tentativa deixa a linha com
+    attempts = 5, fora do SELECT, e a rodada segue com a próxima. Erro passageiro (sem resposta,
+    429, 5xx) não leva à fila morta: o contador dele para em 4.
     """
     due = conn.execute(
         "SELECT id, text, buttons_json FROM outbox WHERE sent_at IS NULL AND not_before <= ?"
-        " ORDER BY id", (_iso(now_utc),)).fetchall()
+        " AND attempts < ? ORDER BY id", (_iso(now_utc), _MAX_ATTEMPTS)).fetchall()
     sent = 0
     for row_id, text, buttons_json in due:
         buttons = ([[(b[0], b[1]) for b in r] for r in json.loads(buttons_json)]
@@ -110,10 +130,19 @@ def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: dateti
             for i, part in enumerate(parts):
                 last = i == len(parts) - 1
                 message_id = client.send_message(chat_id, part, buttons if last else None)
-        except TelegramError as err:
-            conn.execute("UPDATE outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                         (str(err), row_id))
+        except TelegramError as err:  # o texto do TelegramError não tem token
+            transient = _transient(err)
+            cap = _MAX_ATTEMPTS - 1 if transient else _MAX_ATTEMPTS
+            attempts = conn.execute(
+                "UPDATE outbox SET attempts = MIN(attempts + 1, ?), last_error = ? WHERE id = ?"
+                " RETURNING attempts", (cap, str(err), row_id)).fetchone()[0]
             commit()
+            dead = not transient and attempts >= _MAX_ATTEMPTS
+            log.error("outbox %s: envio falhou (tentativa %s, status=%s): %s%s", row_id,
+                      attempts, err.status, err.description,
+                      " - descartada (fila morta)" if dead else "")
+            if dead:
+                continue
             break
         conn.execute("UPDATE outbox SET sent_at = ?, telegram_message_id = ? WHERE id = ?",
                      (_iso(now_utc), message_id, row_id))

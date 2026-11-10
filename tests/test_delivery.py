@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fin.telegram.client import TelegramError
@@ -130,3 +131,74 @@ def test_not_before_in_future_not_sent(conn):
     c = FakeClient()
     assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
     assert c.calls == []
+
+
+# --- I2: linha com erro permanente não trava a fila ---
+
+class StatusClient:
+    """Falha com `status` sempre que o texto está em `bad`."""
+
+    def __init__(self, bad, status, description="Bad Request: chat not found"):
+        self.bad, self.status, self.description = set(bad), status, description
+        self.calls = []
+
+    def send_message(self, chat_id, text, buttons=None):
+        self.calls.append(text)
+        if text in self.bad:
+            raise TelegramError("sendMessage", self.status, self.description)
+        return 1
+
+
+def _attempts(conn, row_id):
+    return conn.execute("SELECT attempts FROM outbox WHERE id = ?", (row_id,)).fetchone()[0]
+
+
+def test_permanent_error_dead_letters_after_5_attempts_and_moves_on(conn, caplog):
+    bad = _outbox(conn, "ruim")
+    good = _outbox(conn, "bom")
+    c = StatusClient({"ruim"}, 400)
+    with caplog.at_level(logging.ERROR, logger="fin.delivery"):
+        for n in range(1, 5):
+            assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
+            assert _attempts(conn, bad) == n
+        assert c.calls == ["ruim"] * 4  # até a 4ª falha a fila espera, em ordem
+        assert flush_outbox(conn, c, 7, utc(10, 12)) == 1  # 5ª falha: descarta e segue
+    assert c.calls == ["ruim"] * 5 + ["bom"]
+    assert _attempts(conn, bad) == 5
+    row = conn.execute("SELECT sent_at, last_error FROM outbox WHERE id = ?", (bad,)).fetchone()
+    assert row[0] is None and "400" in row[1]
+    assert conn.execute("SELECT sent_at FROM outbox WHERE id = ?", (good,)).fetchone()[0]
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
+    assert c.calls == ["ruim"] * 5 + ["bom"]  # linha morta não volta
+    errors = [r for r in caplog.records if r.name == "fin.delivery" and r.levelno == logging.ERROR]
+    assert len(errors) == 5
+    assert all(str(bad) in r.getMessage() and "400" in r.getMessage()
+               and "chat not found" in r.getMessage() for r in errors)
+
+
+def test_transient_error_stops_flush_and_never_dead_letters(conn, caplog):
+    first = _outbox(conn, "um")
+    _outbox(conn, "dois")
+    for status in (500, 502, 429, None, 503, 500, 504):
+        c = StatusClient({"um"}, status, "boom")
+        with caplog.at_level(logging.ERROR, logger="fin.delivery"):
+            assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
+        assert c.calls == ["um"]  # para a rodada, "dois" espera
+    assert _attempts(conn, first) < 5
+    assert "boom" in caplog.text and str(first) in caplog.text
+    ok = StatusClient(set(), 400)
+    assert flush_outbox(conn, ok, 7, utc(10, 12)) == 2
+    assert ok.calls == ["um", "dois"]
+
+
+def test_digest_keyboard_capped_at_100_buttons(conn):
+    for i in range(120):
+        _pending(conn, f"k{i}", f"t{i}")
+    oid = build_digest(conn, utc(10, 20), CFG)
+    text, buttons_json = conn.execute(
+        "SELECT text, buttons_json FROM outbox WHERE id = ?", (oid,)).fetchone()
+    rows = json.loads(buttons_json)
+    labels = [b[0] for r in rows for b in r]
+    assert len(labels) == 100 and labels[-1] == "🔕 100"
+    assert all(len(r) <= 8 for r in rows)
+    assert "120 itens" in text and "120. t119" in text
