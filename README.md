@@ -58,3 +58,7 @@ pwsh scripts\register-tasks.ps1 -Unregister  # remove
 ```
 
 Roda `fin sync` diariamente às 07:00 e no logon. Logs em `data\logs\` (30 dias).
+
+## Telegram
+
+Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md).

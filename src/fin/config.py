@@ -74,6 +74,11 @@ class TelegramSettings:
         return f"TelegramSettings(token='***', chat_id={self.chat_id!r}, db_path={self.db_path!r})"
 
 
+def load_telegram_token(env: Mapping[str, str] | None = None) -> str:
+    """Só o token (usado por `fin telegram-chat-id`, antes de existir TELEGRAM_CHAT_ID)."""
+    return _required(_environ(env), "TELEGRAM_BOT_TOKEN")
+
+
 def load_telegram_settings(env: Mapping[str, str] | None = None) -> TelegramSettings:
     """Config do bot: não exige as variáveis da Pluggy."""
     env = _environ(env)

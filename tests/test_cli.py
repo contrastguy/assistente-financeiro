@@ -302,3 +302,27 @@ def test_vigia_command(cli_runner, db_path, monkeypatch):
     assert "Vigia: 0 novos (0 na fila, 0 no resumo, 0 silenciados)" in res.stdout
     res = cli_runner.invoke(app, ["vigia", "--json"])
     assert json.loads(res.stdout)["new"] == 0
+
+
+def test_telegram_chat_id_lists_chats(cli_runner, db_path, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:tok")
+    updates = {"ok": True, "result": [{"update_id": 1, "message": {
+        "message_id": 1, "chat": {"id": 555, "first_name": "Matheus"}, "text": "/start"}}]}
+    with respx.mock(base_url="https://api.telegram.org") as mock:
+        mock.post("/bot123:tok/getUpdates").respond(json=updates)
+        r = cli_runner.invoke(app, ["telegram-chat-id"])
+    assert r.exit_code == 0, r.output
+    assert "555" in r.output and "Matheus" in r.output
+    with respx.mock(base_url="https://api.telegram.org") as mock:
+        mock.post("/bot123:tok/getUpdates").respond(json={"ok": True, "result": []})
+        r = cli_runner.invoke(app, ["telegram-chat-id"])
+    assert r.exit_code == 0 and "Mande /start" in r.output
+
+
+def test_bot_requires_telegram_env(cli_runner, db_path, monkeypatch):
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    r = cli_runner.invoke(app, ["bot"])
+    assert r.exit_code == 1
+    assert "TELEGRAM_BOT_TOKEN" in r.output
+    assert "Traceback" not in r.output

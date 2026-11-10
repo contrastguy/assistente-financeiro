@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -21,13 +22,15 @@ import typer
 
 from fin import queries
 from fin.categories import add_rule, list_rules
-from fin.config import ConfigError, Settings, load_db_path, load_settings
+from fin.config import (ConfigError, Settings, load_db_path, load_settings,
+                        load_telegram_settings, load_telegram_token)
 from fin.db import connect, migrate
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
 from fin.ofx_import import import_ofx
 from fin.pluggy.client import PluggyClient, PluggyError
 from fin.sync import run_sync
+from fin.telegram.client import TelegramClient, TelegramError
 
 _TZ = ZoneInfo("America/Sao_Paulo")
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
@@ -91,7 +94,7 @@ def _errors() -> Iterator[None]:
     """Erros conhecidos -> mensagem em português no stderr e exit 1 (sem traceback)."""
     try:
         yield
-    except (ConfigError, ValueError, PluggyError, sqlite3.Error) as exc:
+    except (ConfigError, ValueError, PluggyError, TelegramError, sqlite3.Error) as exc:
         msg = str(exc)  # já sem segredo: ConfigError nomeia a variável, PluggyError só status/code/path
     except OSError as exc:
         msg = f"não foi possível acessar {exc.filename or 'o arquivo'}: {exc.strerror or type(exc).__name__}"
@@ -146,6 +149,42 @@ def vigia(json_out: JsonOpt = False) -> None:
     else:
         typer.echo(f"Vigia: {report.new} novos ({report.queued} na fila,"
                    f" {report.digest} no resumo, {report.suppressed} silenciados)")
+
+
+@app.command()
+def bot() -> None:
+    """Roda o bot do Telegram (long polling). Ctrl+C encerra."""
+    import logging
+
+    from fin.telegram.bot import run_bot
+    with _errors():
+        settings = load_telegram_settings()
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        try:
+            run_bot(settings)
+        except KeyboardInterrupt:
+            typer.echo("Bot encerrado.", err=True)
+
+
+@app.command("telegram-chat-id")
+def telegram_chat_id() -> None:
+    """Mostra o chat id de quem mandou mensagem ao bot (só exige TELEGRAM_BOT_TOKEN)."""
+    with _errors():
+        updates = TelegramClient(load_telegram_token()).get_updates(None, 0)
+    chats: dict[int, str] = {}
+    for u in updates:
+        chat = (u.get("message") or {}).get("chat") or {}
+        if "id" not in chat:
+            continue
+        name = chat.get("title") or " ".join(
+            p for p in (chat.get("first_name"), chat.get("last_name")) if p
+        ) or chat.get("username") or "-"
+        chats[chat["id"]] = name
+    if not chats:
+        typer.echo("Nenhuma mensagem. Mande /start para o bot e rode de novo.")
+    for chat_id, name in chats.items():
+        typer.echo(f"{chat_id}  {name}")
 
 
 @app.command()

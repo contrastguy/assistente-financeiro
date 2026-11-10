@@ -1,4 +1,5 @@
-# Executado pela tarefa agendada fin-sync: roda `uv run python -m fin sync` com log diario.
+# Executado pela tarefa agendada fin-sync: roda `uv run python -m fin sync` e depois
+# `python -m fin vigia` (mesmo log diario). O codigo de saida e o do sync.
 # Nao recebe nem grava segredos; o .env e lido pelo proprio fin em tempo de execucao.
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
@@ -41,4 +42,9 @@ $ErrorActionPreference = 'Continue'
 & $uv run python -m fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 $code = $LASTEXITCODE
 Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $code)
+
+# O vigia roda mesmo se o sync falhou (avisa o que ja esta no banco, inclusive a falha).
+Write-Log ("[{0}] fin vigia iniciado" -f (Get-Date -Format 's'))
+& $uv run python -m fin vigia 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+Write-Log ("[{0}] fin vigia terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
 exit $code
