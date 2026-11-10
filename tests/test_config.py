@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fin.config import ConfigError, load_db_path, load_settings
+from fin.config import ConfigError, load_db_path, load_settings, load_telegram_settings
 
 
 def test_missing_secret_names_variable():
@@ -33,3 +33,19 @@ def test_dotenv_found_from_cwd(tmp_path, monkeypatch):
     monkeypatch.setenv("FIN_DB_PATH", "placeholder")  # registra restauração (ausente)
     monkeypatch.delenv("FIN_DB_PATH")
     assert load_db_path() == Path("from-dotenv.db")
+
+
+def test_telegram_settings_negative_chat_id():
+    s = load_telegram_settings({"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "-100"})
+    assert s.chat_id == -100
+    assert "123:abc" not in repr(s)
+
+
+def test_telegram_missing_token():
+    with pytest.raises(ConfigError, match="TELEGRAM_BOT_TOKEN"):
+        load_telegram_settings({"TELEGRAM_CHAT_ID": "1"})
+
+
+def test_telegram_invalid_chat_id():
+    with pytest.raises(ConfigError, match="TELEGRAM_CHAT_ID"):
+        load_telegram_settings({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "abc"})

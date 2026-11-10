@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from conftest import load_fixture
 from fin import cli
-from fin.cli import app, format_brl
+from fin.cli import app
 from fin.db import connect, migrate
 
 SECRET = "s3cr3t-value-xyz"
@@ -54,23 +54,6 @@ def _seed(path, accounts=(), txs=()):
             (f"e{i}", day, desc, cents))
     conn.commit()
     conn.close()
-
-
-@pytest.mark.parametrize("cents,text", [
-    (0, "R$ 0,00"),
-    (5, "R$ 0,05"),
-    (-5, "-R$ 0,05"),
-    (123456, "R$ 1.234,56"),
-    (-123456, "-R$ 1.234,56"),
-    (123456789, "R$ 1.234.567,89"),
-    (100000000, "R$ 1.000.000,00"),
-])
-def test_format_brl(cents, text):
-    assert format_brl(cents) == text
-
-
-def test_format_brl_none():
-    assert format_brl(None) == "-"
 
 
 def test_cli_null_balance_and_bill_total_print_dash(cli_runner, db_path, use_fake):

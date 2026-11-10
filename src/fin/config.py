@@ -62,3 +62,24 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if not items:
         raise ConfigError("Variável de ambiente ausente: PLUGGY_ITEM_IDS")
     return Settings(client_id, client_secret, items, _db_path(env))
+
+
+@dataclass(frozen=True)
+class TelegramSettings:
+    token: str
+    chat_id: int
+    db_path: Path
+
+    def __repr__(self) -> str:
+        return f"TelegramSettings(token='***', chat_id={self.chat_id!r}, db_path={self.db_path!r})"
+
+
+def load_telegram_settings(env: Mapping[str, str] | None = None) -> TelegramSettings:
+    """Config do bot: não exige as variáveis da Pluggy."""
+    env = _environ(env)
+    token = _required(env, "TELEGRAM_BOT_TOKEN")
+    try:
+        chat_id = int(_required(env, "TELEGRAM_CHAT_ID"))
+    except ValueError:
+        raise ConfigError("TELEGRAM_CHAT_ID inválido") from None
+    return TelegramSettings(token, chat_id, _db_path(env))

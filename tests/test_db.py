@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from fin.db import connect, migrate
 
 
@@ -71,3 +73,14 @@ def test_connect_uses_wal_and_busy_timeout(tmp_path):
     conn = connect(tmp_path / "fin.db")
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
+def test_migrate_creates_e1_tables(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn); migrate(conn)
+    names = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+    assert {"app_state", "alerts", "alert_suppressions", "outbox"} <= names
+    ins = ("insert into alerts(key, rule, target, urgency, text, status, silenceable, created_at)"
+           " values ('k','r','t','digest','x','queued',1,'2026-01-01')")
+    conn.execute(ins)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(ins)

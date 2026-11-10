@@ -23,6 +23,7 @@ from fin import queries
 from fin.categories import add_rule, list_rules
 from fin.config import ConfigError, Settings, load_db_path, load_settings
 from fin.db import connect, migrate
+from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
 from fin.ofx_import import import_ofx
 from fin.pluggy.client import PluggyClient, PluggyError
@@ -57,24 +58,8 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def format_brl(cents: int | None) -> str:
-    """Centavos em formato BR: 123456 -> 'R$ 1.234,56'; negativo -> '-R$ 1.234,56'.
-
-    None (valor que a Pluggy não informou) -> '-'.
-    """
-    if cents is None:
-        return "-"
-    sign = "-" if cents < 0 else ""
-    reais, cent = divmod(abs(cents), 100)
-    return f"{sign}R$ {reais:,}".replace(",", ".") + f",{cent:02d}"
-
-
-def _br_date(iso: str | None) -> str:
-    return date.fromisoformat(iso[:10]).strftime("%d/%m/%Y") if iso else "-"
-
-
 def _consent_date(iso: str | None) -> str:
-    return _br_date(local_date(iso)) if iso else "-"
+    return br_date(local_date(iso)) if iso else "-"
 
 
 def _br_datetime(iso: str | None) -> str:
@@ -219,7 +204,7 @@ def faturas(json_out: JsonOpt = False) -> None:
     if not rows:
         typer.echo("Nenhuma fatura a vencer.")
     for r in rows:
-        typer.echo(f"{_br_date(r['due_date'])}  {r['account_name']:<28} "
+        typer.echo(f"{br_date(r['due_date'])}  {r['account_name']:<28} "
                    f"{format_brl(r['total_cents']):>16}  mínimo {format_brl(r['minimum_cents'])}")
 
 
@@ -240,7 +225,7 @@ def investimentos(json_out: JsonOpt = False) -> None:
     typer.echo("Ativos:")
     for a in data["assets"]:
         kind = a["type"] + (f"/{a['subtype']}" if a["subtype"] else "")
-        due = f"  vence {_br_date(a['due_date'])}" if a["due_date"] else ""
+        due = f"  vence {br_date(a['due_date'])}" if a["due_date"] else ""
         typer.echo(f"  {a['name']:<32} {kind:<24} {format_brl(a['balance_cents']):>16}{due}")
 
 

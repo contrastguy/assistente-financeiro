@@ -123,3 +123,41 @@ SELECT
     ) AS category
 FROM transactions t
 WHERE t.duplicate_of IS NULL;
+
+-- E1: estado do bot/vigia, fila de saída e alertas
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY,
+    text TEXT NOT NULL,
+    buttons_json TEXT,
+    not_before TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    attempts INT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    telegram_message_id INT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    rule TEXT NOT NULL,
+    target TEXT NOT NULL,
+    urgency TEXT NOT NULL CHECK (urgency IN ('urgent','immediate','digest')),
+    text TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('baseline','suppressed','queued','pending_digest','digested')),
+    silenceable INT NOT NULL,
+    created_at TEXT NOT NULL,
+    outbox_id INT REFERENCES outbox(id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS alert_suppressions (
+    rule TEXT NOT NULL,
+    target TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (rule, target)
+) STRICT;
