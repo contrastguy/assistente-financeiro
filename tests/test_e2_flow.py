@@ -101,3 +101,46 @@ def test_user_adjusts_a_budget_by_chatting(conn):
     send(press(buttons[0][0][1]))
     send(msg("/orcamento", 4))
     assert "(ajustado)" not in c.sent[-1][0] and "de R$ 640,00" in c.sent[-1][0]
+
+
+def test_user_creates_and_removes_a_watch_by_chatting(conn):
+    """'me avise se delivery passar de R$ 300 no mês' → proposta → Salvar → Vigia avisa → /vigias remove."""
+    add_item(conn)
+    acc = add_account(conn)
+    add_history(conn, acc, {m: {"Food delivery": 20000} for m in
+                            ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10",
+                             "2026-11"]})
+    conn.commit()
+    c = Client()
+
+    def send(update, ai=None):
+        handle_update(conn, c, 7, update, TODAY, NOW, conn.commit, ai=ai)
+
+    run_vigia(conn, NOW, VigiaConfig(budget_min_cents=10**12))  # base inicial
+    conn.commit()
+    send(msg("me avise se delivery passar de R$ 300 no mês"), ScriptedAi(
+        ("Crio esse vigia.", {"kind": "add_watch_rule", "target_kind": "category",
+                              "target": "food delivery", "limit_cents": 30000,
+                              "period": "month"})))
+    text, buttons = c.sent[-1]
+    assert "Vigia: avisar quando Food delivery passar de R$ 300,00 no mês." in text
+    assert conn.execute("select count(*) from watch_rules").fetchone()[0] == 0  # só o botão grava
+    send(press(buttons[0][0][1]))
+    assert conn.execute("select count(*) from watch_rules").fetchone()[0] == 1
+
+    cfg = VigiaConfig(budget_min_cents=10**12)
+    assert run_vigia(conn, NOW, cfg).new == 0  # ainda abaixo do limite
+    add_tx(conn, acc, "2026-12-05", "IFOOD", -32000, category="Food delivery")
+    conn.commit()
+    r = run_vigia(conn, NOW, cfg)
+    conn.commit()
+    assert r.new == 1 and r.queued == 1
+    outbox = conn.execute("select text from outbox order by id desc").fetchone()[0]
+    assert "Food delivery: R$ 320,00 no mês (seu limite: R$ 300,00)" in outbox
+    assert run_vigia(conn, NOW, cfg).new == 0  # uma vez por mês
+
+    send(msg("/vigias", 5))
+    assert "1. Food delivery: R$ 320,00 de R$ 300,00 no mês (106%)" in c.sent[-1][0]
+    send(press("wr:1"))
+    assert c.answers[-1] == "Vigia removido."
+    assert conn.execute("select count(*) from watch_rules").fetchone()[0] == 0
