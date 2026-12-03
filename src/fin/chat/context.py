@@ -12,14 +12,19 @@ código executa; ver `service.py`.
 from __future__ import annotations
 
 import sqlite3
+import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from fin import queries
 from fin.chat.mask import clean_description
+from fin.calc import installments
 from fin.fmt import format_brl
+from fin.market import report as market_report
+from fin.market import store as market_store
 from fin.normalize import fold
 from fin.organizer import budget as bud
+from fin.organizer import goals as goals_mod
 from fin.organizer import watch
 
 RECENT_DAYS = 30
@@ -39,7 +44,19 @@ SYSTEM_PROMPT = (
     "se o usuário corrigir a categoria de uma compra, proponha add_category_rule com o trecho ESTÁVEL do "
     "estabelecimento (sem números de pedido, parcela ou data), para valer a todas as compras dele (a regra mais específica vence; se o resumo disser que algumas "
     "ficam por outra regra, ofereça um trecho mais específico); "
-    "o bot mostra o resumo e pede a confirmação com botões. Não recomende comprar ativos."
+    "o bot mostra o resumo e pede a confirmação com botões. Não recomende comprar ativos. "
+    "METAS: para criar, alterar ou remover uma meta devolva `proposal` set_goal/remove_goal (valor em "
+    "centavos, prazo AAAA-MM ou null, aporte mensal ou null, prioridade 1 = primeira a ser preenchida, "
+    "contas pelo nome em SALDOS); se faltar valor, prazo ou contas, pergunte em `reply` em vez de "
+    "inventar. CARTÕES: quando uma conta de cartão tem mais de um cartão (bloco CARTÕES), eles são "
+    "'cartão 1', 'cartão 2'...; para marcar um cartão adicional como não sendo do usuário use "
+    "set_card_share com o apelido ou com o final que o USUÁRIO digitou. "
+    "MERCADO E CÁLCULOS: taxas, índices (CDI, Selic, IPCA, TR, Focus, Tesouro), impostos e qualquer "
+    "projeção, comparação de renda fixa, simulação 'e se', reserva de emergência ou andamento de metas "
+    "vêm SOMENTE dos blocos MERCADO e CONSULTA, nunca de memória. Se a pergunta precisa de um cálculo, "
+    "devolva `calc` (tipos fechados) e responda na 2ª etapa só com o resultado; o bot anexa as premissas "
+    "e as fontes à sua resposta, então não as repita. Se faltar dado de mercado, diga que faltou. "
+    "Mostre números e diferenças, nunca mande escolher ou comprar um produto."
 )
 
 RESPONSE_SCHEMA = {
@@ -57,7 +74,13 @@ RESPONSE_SCHEMA = {
                             "da categoria ou do estabelecimento passar do limite no período), "
                             "{kind:'set_account_share',account,weight_pct} (account = nome da conta como "
                             "aparece em SALDOS, com o tipo entre parênteses se houver repetição; "
-                            "weight_pct 0 = não é meu, 1-99 = compartilhado, 100 = volta ao normal)."),
+                            "weight_pct 0 = não é meu, 1-99 = compartilhado, 100 = volta ao normal), "
+                            "{kind:'set_card_share',account,card,weight_pct} (card = 'cartão N' do bloco "
+                            "CARTÕES ou o final de 4 dígitos que o usuário disse; 0 = não é meu), "
+                            "{kind:'set_goal',name,target_cents,deadline:'AAAA-MM'|null,"
+                            "monthly_cents|null,priority 1-10,accounts:[nome da conta]} (cria ou "
+                            "atualiza a meta pelo nome; só contas corrente/poupança), "
+                            "{kind:'remove_goal',name}."),
         },
         "query": {
             "type": ["object", "null"],
@@ -65,8 +88,21 @@ RESPONSE_SCHEMA = {
                             "(AAAA-MM-DD), category, account, text, limit<=100}. Use null se os "
                             "dados do contexto bastam."),
         },
+        "calc": {
+            "type": ["object", "null"],
+            "description": ("Peça um cálculo ao código em vez de responder já (use null se não precisa): "
+                            "{kind:'compare',amount_cents|null (null = todo o saldo disponível),months 1-120,"
+                            "cdb_pct|null,lci_pct|null} (poupança, CDB, LCI/LCA e Tesouro pelo retorno "
+                            "líquido), {kind:'retro',amount_cents|null,months 3-24} (o que a poupança "
+                            "rendeu vs. alternativas, histórico), {kind:'what_if',mode:'aporte'|'corte'|"
+                            "'mover',amount_cents (por mês no aporte e no corte; único no mover),"
+                            "category|null (só no corte),from_product|null,to_product,pct_cdi|null,"
+                            "years|null (ex.: [5,10,20])} com produtos poupanca|tesouro_selic|cdb|lci, "
+                            "{kind:'emergency',target_months|null}, {kind:'goals'} (andamento das metas). "
+                            "Se o usuário não disse o produto de um 'e se', pergunte em reply."),
+        },
     },
-    "required": ["reply", "proposal", "query"],
+    "required": ["reply", "proposal", "query", "calc"],
 }
 
 
@@ -150,7 +186,8 @@ def format_transactions(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
-def build_snapshot(conn: sqlite3.Connection, today: date) -> str:
+def build_snapshot(conn: sqlite3.Connection, today: date, now_utc: datetime | None = None) -> str:
+    now_utc = now_utc or datetime.now(timezone.utc)
     parts = [f"Hoje: {today.isoformat()}"]
     accounts = queries.balances(conn)
     labels = queries.account_labels(conn)
@@ -189,12 +226,66 @@ def build_snapshot(conn: sqlite3.Connection, today: date) -> str:
         parts.append("VIGIAS DO USUÁRIO (aviso quando o gasto passa do limite):\n" + "\n".join(
             f"- {watch.label(r)}: {format_brl(watch.spent_cents(conn, r, today))} de "
             f"{format_brl(r.limit_cents)} {watch.period_text(r.period)}" for r in watchers))
+    parts.append("MERCADO (fonte e data em cada número; só use estes números de mercado):\n"
+                 + market_report.market_text(market_store.load_snapshot(conn, today), now_utc))
+    goals = goals_mod.list_goals(conn)
+    if goals:
+        prog = goals_mod.progress(conn, today)
+        names = queries.account_labels(conn)
+        parts.append("METAS DO USUÁRIO (guardado de alvo; contas; prioridade 1 é preenchida primeiro):\n"
+                     + "\n".join(
+            f"- {g.name}: {format_brl(prog[g.id].saved_cents)} de {format_brl(g.target_cents)}"
+            f" ({prog[g.id].pct}%), prazo {g.deadline or 'sem prazo'}, aporte planejado"
+            f" {format_brl(g.monthly_cents) if g.monthly_cents is not None else 'não definido'},"
+            f" prioridade {g.priority}, contas: {', '.join(names.get(a, '?') for a in g.account_ids)}"
+            for g in goals))
+    parts.append("PARCELAS EM ANDAMENTO:\n" + installments.render(installments.active(conn, today), today))
+    cards = _cards_block(conn, today)
+    if cards:
+        parts.append(cards)
     since = (today - timedelta(days=RECENT_DAYS)).isoformat()
     recent = query_transactions(conn, TxQuery(date_from=since, limit=RECENT_LIMIT))
     parts.append(f"TRANSAÇÕES DOS ÚLTIMOS {RECENT_DAYS} DIAS (data | conta | valor | categoria |"
                  f" descrição; até {RECENT_LIMIT}, mais recentes primeiro):\n"
                  + format_transactions(recent))
     return "\n\n".join(parts)
+
+
+def _cards_block(conn: sqlite3.Connection, today: date) -> str:
+    """Cartões de contas com mais de um cartão, só por apelido (o final nunca vai para a IA)."""
+    cards = queries.cards(conn, today)
+    labels = queries.account_labels(conn)
+    per_account: dict[int, list[dict]] = {}
+    for c in cards:
+        per_account.setdefault(c["account_id"], []).append(c)
+    lines = []
+    for account_id, items in per_account.items():
+        if len(items) < 2:
+            continue
+        lines.append(f"- {labels.get(account_id, '?')}:")
+        for c in items:
+            lines.append(f"  - {c['alias']}: gasto do mês {format_brl(c['month_cents'])}, compras"
+                         f" recentes: {', '.join(c['merchants']) or 'nenhuma'}"
+                         f"{queries.weight_tag(c['weight_pct'])}")
+    return ("CARTÕES (apelidos; o final real não é informado):\n" + "\n".join(lines)) if lines else ""
+
+
+_PCT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+
+def unsupported_percentages(reply: str, allowed_text: str) -> list[str]:
+    """Percentuais do texto da IA que não aparecem (nem arredondados em 0,05 p.p.) nos dados que
+    ela recebeu, na pergunta ou no histórico. Serve para avisar, não para bloquear."""
+    def nums(text: str) -> list[float]:
+        return [float(m.replace(",", ".")) for m in _PCT.findall(text)]
+
+    allowed = nums(allowed_text)
+    out = []
+    for m in _PCT.finditer(reply):
+        value = float(m.group(1).replace(",", "."))
+        if not any(abs(value - a) <= 0.051 for a in allowed) and m.group(0).strip() not in out:
+            out.append(m.group(0).strip())
+    return out
 
 
 def build_prompt(snapshot: str, history: list[dict], question: str,
