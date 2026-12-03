@@ -348,3 +348,16 @@ def test_remove_watch_garbage_and_other_chat(conn):
     assert run(conn, cb("wr:")).answers[0][1] == "Vigia inválido."
     c = run(conn, cb("wr:1", chat=999))
     assert c.answers == [] and len(watch.list_rules(conn)) == 1
+
+
+def test_saldo_disambiguates_duplicate_names_and_tags_weights(conn):
+    add_item(conn)
+    add_account(conn, name="Banco X", subtype="CHECKING_ACCOUNT")
+    b = add_account(conn, name="Banco X", subtype="SAVINGS_ACCOUNT")
+    c = add_account(conn, name="Cartão da mãe", type="CREDIT", subtype="CREDIT_CARD")
+    conn.execute("insert into account_weights values (?, 0, 'x')", (c,))
+    conn.execute("insert into account_weights values (?, 30, 'x')", (b,))
+    lines = run(conn, msg("/saldo")).sent[0][1].splitlines()
+    assert "Banco X (conta corrente): R$ 0,00" in lines
+    assert "Banco X (poupança) [compartilhado: 30% é meu]: R$ 0,00" in lines
+    assert "Cartão da mãe [não é meu: fora dos gastos]: R$ 0,00" in lines

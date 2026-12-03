@@ -41,9 +41,12 @@ def _saldo(conn: sqlite3.Connection) -> str:
     rows = queries.balances(conn)
     if not rows:
         return "Nenhuma conta."
+    labels = queries.account_labels(conn)
+    weights = queries.account_weights(conn)
     lines = []
     for r in rows:
-        line = f"{r['name']}: {format_brl(r['balance_cents'])}"
+        name = labels.get(r["id"], r["name"]) + queries.weight_tag(weights.get(r["id"]))
+        line = f"{name}: {format_brl(r['balance_cents'])}"
         if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
             line += (f" (limite disponível {format_brl(r['available_limit_cents'])}"
                      f" de {format_brl(r['credit_limit_cents'])})")

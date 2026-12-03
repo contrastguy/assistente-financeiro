@@ -109,3 +109,27 @@ def test_weight_tags():
     assert queries.weight_tag(None) == "" and queries.weight_tag(100) == ""
     assert "não é meu" in queries.weight_tag(0)
     assert queries.weight_tag(40) == " [compartilhado: 40% é meu]"
+
+
+# --- o que a IA e o /saldo mostram ---
+
+def test_snapshot_and_transactions_show_labels_and_weight_tags(conn):
+    from fin.chat import context as cx
+    add_item(conn)
+    a = add_account(conn, name="Banco X", subtype="CHECKING_ACCOUNT")
+    b = add_account(conn, name="Banco X", subtype="SAVINGS_ACCOUNT")
+    c = add_account(conn, name="Cartão da mãe", type="CREDIT", subtype="CREDIT_CARD")
+    weigh(conn, c, 0)
+    weigh(conn, b, 40)
+    add_tx(conn, c, "2026-11-30", "LOJA DA MAE", -7000, category="Shopping")
+    add_tx(conn, a, "2026-11-30", "MERCADO", -3000, category="Mercado")
+    s = cx.build_snapshot(conn, TODAY)
+    assert "- Banco X (conta corrente):" in s and "- Banco X (poupança) [compartilhado: 40% é meu]:" in s
+    assert "- Cartão da mãe [não é meu: fora dos gastos]:" in s
+    assert "| Cartão da mãe [não é meu: fora dos gastos] | -R$ 70,00 |" in s  # a IA ainda pode ver
+    assert "Shopping" not in s.split("GASTO POR CATEGORIA")[1].split("ORÇAMENTO")[0]  # mas não conta
+    rows = cx.query_transactions(conn, cx.parse_query({"account": "banco x (conta"}))
+    assert [r["description"] for r in rows] == ["MERCADO"]
+    assert cx.query_transactions(conn, cx.parse_query({"account": "inexistente"})) == []
+    assert "account_id" in rows[0] and "set_account_share" in cx.RESPONSE_SCHEMA[
+        "properties"]["proposal"]["description"]
