@@ -126,3 +126,24 @@ def test_rule_precedence_most_specific_wins_then_newest(tmp_path):
     add("pedido", "Outros")  # mais curta que as demais: não muda nada
     assert _category(conn, t) == "Mercado" and _category(conn, plain) == "Delivery"
 
+
+
+def test_account_weights_table_and_view_columns(tmp_path):
+    import sqlite3
+
+    import pytest
+    conn = connect(tmp_path / "fin.db"); migrate(conn); migrate(conn)
+    t = _seed(conn, "LOJA", "Food")
+    row = conn.execute("select weight_pct, my_cents, amount_cents from v_transactions where id=?",
+                       (t,)).fetchone()
+    assert tuple(row) == (100, -100, -100)  # sem linha em account_weights: 100% meu
+    conn.execute("insert into account_weights values (1, 50, 'x')")
+    row = conn.execute("select weight_pct, my_cents from v_transactions where id=?", (t,)).fetchone()
+    assert tuple(row) == (50, -50)
+    conn.execute("update account_weights set weight_pct = 0")
+    assert conn.execute("select my_cents from v_transactions where id=?", (t,)).fetchone()[0] == 0
+    for bad in (-1, 100, 150):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("update account_weights set weight_pct = ?", (bad,))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("insert into account_weights values (999, 10, 'x')")  # conta inexistente

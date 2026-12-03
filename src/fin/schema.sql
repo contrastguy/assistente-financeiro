@@ -110,6 +110,14 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     message TEXT NOT NULL
 ) STRICT;
 
+-- E2: quanto de uma conta/cartão é do usuário (sem linha = 100%). 0 = "não meu" (fica fora de
+-- gastos, orçamento e avisos); 1..99 = compartilhado (conta só essa parte).
+CREATE TABLE IF NOT EXISTS account_weights (
+    account_id INT PRIMARY KEY REFERENCES accounts(id),
+    weight_pct INT NOT NULL CHECK (weight_pct >= 0 AND weight_pct < 100),
+    created_at TEXT NOT NULL
+) STRICT;
+
 -- Precedência das regras de categoria: vence a regra MAIS ESPECÍFICA (texto mais longo, comparado
 -- com fold); em empate, a MAIS RECENTE (uma correção nova substitui a antiga).
 DROP VIEW IF EXISTS v_transactions;
@@ -122,8 +130,11 @@ SELECT
           ORDER BY length(fold(r.pattern)) DESC, r.id DESC LIMIT 1),
         t.pluggy_category,
         'Sem categoria'
-    ) AS category
+    ) AS category,
+    COALESCE(w.weight_pct, 100) AS weight_pct,
+    CAST(ROUND(t.amount_cents * COALESCE(w.weight_pct, 100) / 100.0) AS INT) AS my_cents
 FROM transactions t
+LEFT JOIN account_weights w ON w.account_id = t.account_id
 WHERE t.duplicate_of IS NULL;
 
 -- E1: estado do bot/vigia, fila de saída e alertas
@@ -173,7 +184,8 @@ CREATE TABLE IF NOT EXISTS budget_overrides (
 
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule')),
+    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule',
+                                  'set_account_share')),
     payload_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),
