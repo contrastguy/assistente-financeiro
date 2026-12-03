@@ -118,6 +118,21 @@ CREATE TABLE IF NOT EXISTS account_weights (
     created_at TEXT NOT NULL
 ) STRICT;
 
+-- E3: final do cartão por transação (a Pluggy manda em creditCardMetadata.cardNumber) e o peso
+-- de cada cartão (adicional de outra pessoa = 0; sem linha, vale o peso da conta).
+CREATE TABLE IF NOT EXISTS transaction_cards (
+    transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE,
+    card_tail TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS card_weights (
+    account_id INT NOT NULL REFERENCES accounts(id),
+    card_tail TEXT NOT NULL,
+    weight_pct INT NOT NULL CHECK (weight_pct >= 0 AND weight_pct < 100),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, card_tail)
+) STRICT;
+
 -- Precedência das regras de categoria: vence a regra MAIS ESPECÍFICA (texto mais longo, comparado
 -- com fold); em empate, a MAIS RECENTE (uma correção nova substitui a antiga).
 DROP VIEW IF EXISTS v_transactions;
@@ -131,10 +146,12 @@ SELECT
         t.pluggy_category,
         'Sem categoria'
     ) AS category,
-    COALESCE(w.weight_pct, 100) AS weight_pct,
-    CAST(ROUND(t.amount_cents * COALESCE(w.weight_pct, 100) / 100.0) AS INT) AS my_cents
+    COALESCE(cw.weight_pct, w.weight_pct, 100) AS weight_pct,
+    CAST(ROUND(t.amount_cents * COALESCE(cw.weight_pct, w.weight_pct, 100) / 100.0) AS INT) AS my_cents
 FROM transactions t
 LEFT JOIN account_weights w ON w.account_id = t.account_id
+LEFT JOIN transaction_cards tc ON tc.transaction_id = t.id
+LEFT JOIN card_weights cw ON cw.account_id = t.account_id AND cw.card_tail = tc.card_tail
 WHERE t.duplicate_of IS NULL;
 
 -- E1: estado do bot/vigia, fila de saída e alertas
@@ -185,7 +202,7 @@ CREATE TABLE IF NOT EXISTS budget_overrides (
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule',
-                                  'set_account_share')),
+                                  'set_account_share','set_goal','remove_goal','set_card_share')),
     payload_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),
@@ -230,3 +247,60 @@ CREATE TABLE IF NOT EXISTS watch_rules (
     UNIQUE (kind, target, period)
 ) STRICT;
 
+-- E3: dados de mercado (fontes públicas; cada linha guarda quando foi buscada)
+CREATE TABLE IF NOT EXISTS market_series (
+    series TEXT NOT NULL,          -- cdi_aa, cdi_dia, selic_meta, ipca_mensal, tr
+    date TEXT NOT NULL,            -- AAAA-MM-DD (início do período)
+    value REAL NOT NULL,           -- como a fonte publica (% a.a., % a.d. ou % no período)
+    end_date TEXT,                 -- fim do período (TR)
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (series, date)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS market_focus (
+    indicator TEXT NOT NULL,       -- IPCA, Selic
+    ref_year INT NOT NULL,
+    data_date TEXT NOT NULL,       -- data da pesquisa Focus
+    median REAL NOT NULL,
+    stddev REAL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (indicator, ref_year)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS market_tesouro (
+    kind TEXT NOT NULL,            -- Tesouro Selic, Tesouro IPCA+, Tesouro Prefixado ...
+    maturity TEXT NOT NULL,        -- AAAA-MM-DD
+    base_date TEXT NOT NULL,       -- data-base das taxas
+    buy_rate REAL,
+    sell_rate REAL,
+    buy_pu REAL,
+    sell_pu REAL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (kind, maturity)
+) STRICT;
+
+-- Última tentativa por fonte (sgs, focus, tesouro): para saber a idade do cache
+CREATE TABLE IF NOT EXISTS market_meta (
+    source TEXT PRIMARY KEY,
+    attempted_at TEXT NOT NULL,
+    ok INT NOT NULL,
+    fetched_at TEXT,
+    note TEXT
+) STRICT;
+
+-- E3: metas
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    target_cents INT NOT NULL CHECK (target_cents > 0),
+    deadline TEXT,                 -- AAAA-MM ou NULL
+    monthly_cents INT CHECK (monthly_cents IS NULL OR monthly_cents >= 0),
+    priority INT NOT NULL CHECK (priority >= 1),
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS goal_accounts (
+    goal_id INT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    account_id INT NOT NULL REFERENCES accounts(id),
+    PRIMARY KEY (goal_id, account_id)
+) STRICT;
