@@ -18,3 +18,6 @@ class VigiaConfig:
     digest_hour: int = 20
     quiet_start: int = 22
     quiet_end: int = 7
+    budget_auto_pct: int = 120  # orçamento automático: avisa a partir de 120%
+    budget_manual_pct: int = 100  # ajuste manual: avisa a partir de 100%
+    budget_min_cents: int = 10_000  # orçamento abaixo de R$100 não alerta

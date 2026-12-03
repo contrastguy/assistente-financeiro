@@ -250,7 +250,7 @@ def test_hostile_description_is_plain_and_short(conn):
 def test_all_rules_order():
     assert [f.__name__ for f in rules.ALL_RULES] == [
         "rule_connection", "rule_bill_due", "rule_duplicate", "rule_outlier",
-        "rule_new_subscription", "rule_fees", "rule_refund_without_purchase"]
+        "rule_new_subscription", "rule_fees", "rule_refund_without_purchase", "rule_budget"]
 
 
 # --- I3: PENDING não é candidato (ao postar ganha outro id e re-alertaria) ---
@@ -352,3 +352,51 @@ def test_connection_first_ever_run_failing_waits(conn):
     add_item(conn, level="ERRO", message="sem resposta")
     _run(conn, "it1", 0, "sem resposta")
     assert rules.rule_connection(conn, TODAY, CFG, None) == []
+
+
+# --- E2 Task 4: categoria estourando o orçamento ---
+
+def _budget_setup(conn, cents=100_000):
+    from tests.factories import add_history
+    add_item(conn)
+    acc = add_account(conn)
+    add_history(conn, acc, {m: {"Restaurantes": cents}
+                            for m in ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08",
+                                      "2026-09", "2026-10"]})
+    return acc
+
+
+def test_budget_auto_alerts_at_120_not_before(conn):
+    acc = _budget_setup(conn)  # orçamento automático R$ 1.000,00
+    add_tx(conn, acc, "2026-11-03", "x", -119_000, category="Restaurantes")
+    assert rules.rule_budget(conn, TODAY, CFG, None) == []
+    add_tx(conn, acc, "2026-11-04", "x", -1_000, category="Restaurantes")
+    (c,) = rules.rule_budget(conn, TODAY, CFG, None)
+    assert c.key == "budget:restaurantes:2026-11" and c.rule == "budget"
+    assert c.target == "category:Restaurantes" and c.urgency == "digest" and c.silenceable
+    assert "120%" in c.text and "R$ 1.200,00 de R$ 1.000,00" in c.text
+
+
+def test_budget_manual_alerts_at_100(conn):
+    from fin.organizer.budget import set_override
+    acc = _budget_setup(conn)
+    set_override(conn, "Restaurantes", 50_000)
+    add_tx(conn, acc, "2026-11-03", "x", -49_900, category="Restaurantes")
+    assert rules.rule_budget(conn, TODAY, CFG, None) == []
+    add_tx(conn, acc, "2026-11-04", "x", -100, category="Restaurantes")
+    assert len(rules.rule_budget(conn, TODAY, CFG, None)) == 1
+
+
+def test_budget_below_floor_never_alerts(conn):
+    acc = _budget_setup(conn, cents=5_000)  # R$ 50,00 < piso de R$ 100,00
+    add_tx(conn, acc, "2026-11-03", "x", -50_000, category="Restaurantes")
+    assert rules.rule_budget(conn, TODAY, CFG, None) == []
+
+
+def test_budget_key_changes_by_month(conn):
+    acc = _budget_setup(conn)
+    add_tx(conn, acc, "2026-11-03", "x", -150_000, category="Restaurantes")
+    add_tx(conn, acc, "2026-12-03", "x", -150_000, category="Restaurantes")
+    (nov,) = rules.rule_budget(conn, TODAY, CFG, None)
+    (dec,) = rules.rule_budget(conn, date(2026, 12, 10), CFG, None)
+    assert nov.key != dec.key

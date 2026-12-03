@@ -6,7 +6,8 @@ from factories import add_account, add_bill, add_item, add_tx
 from fin.vigia.config import VigiaConfig
 from fin.vigia.runner import run_vigia, schedule_time
 
-CFG = VigiaConfig()
+# regra de orçamento desligada aqui (piso altíssimo): tem testes próprios em test_vigia_rules.py
+CFG = VigiaConfig(budget_min_cents=10**12)
 NOW = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)  # 12:00 em São Paulo
 TODAY = date(2026, 11, 10)
 

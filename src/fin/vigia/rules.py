@@ -9,6 +9,7 @@ from typing import Literal
 
 from fin.fmt import br_date, format_brl
 from fin.normalize import fold
+from fin.organizer.budget import budget_status
 from fin.queries import _VISIBLE, EXCLUDED_FROM_SPENDING, renewal_warnings
 from fin.vigia.config import VigiaConfig
 from fin.vigia.merchant import merchant_key, short_desc
@@ -295,5 +296,22 @@ def rule_refund_without_purchase(conn, today: date, cfg: VigiaConfig,
     return out
 
 
+def rule_budget(conn, today: date, cfg: VigiaConfig, since: date | None) -> list[Candidate]:
+    """Categoria que passou do orçamento no mês: 120% se automático, 100% se ajuste manual."""
+    month = today.strftime("%Y-%m")
+    out = []
+    for r in budget_status(conn, month, today).lines:
+        limit = cfg.budget_manual_pct if r["source"] == "manual" else cfg.budget_auto_pct
+        if r["budget_cents"] < cfg.budget_min_cents or r["pct"] < limit:
+            continue
+        out.append(Candidate(
+            f"budget:{fold(r['category'])}:{month}", "budget", f"category:{r['category']}",
+            "digest",
+            f"💸 {r['category']} está em {r['pct']}% do orçamento do mês"
+            f" ({format_brl(r['spent_cents'])} de {format_brl(r['budget_cents'])})"))
+    return out
+
+
 ALL_RULES: tuple = (rule_connection, rule_bill_due, rule_duplicate, rule_outlier,
-                    rule_new_subscription, rule_fees, rule_refund_without_purchase)
+                    rule_new_subscription, rule_fees, rule_refund_without_purchase,
+                    rule_budget)
