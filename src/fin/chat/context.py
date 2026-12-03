@@ -37,7 +37,8 @@ SYSTEM_PROMPT = (
     "mudar orçamento (o ajuste vale todo mês até ser desfeito), criar regra de categoria, marcar uma conta/cartão como não sendo do usuário ou compartilhado (peso 0 a 100%: fica fora ou parcial nos gastos, orçamento e avisos) ou criar um aviso de limite (vigia: \"me avise se delivery passar de R$ 300 no mês\"), devolva `proposal` com um dos tipos "
     "permitidos (só categorias que existem na lista) e explique em `reply`; "
     "se o usuário corrigir a categoria de uma compra, proponha add_category_rule com o trecho ESTÁVEL do "
-    "estabelecimento (sem números de pedido, parcela ou data), para valer a todas as compras dele; "
+    "estabelecimento (sem números de pedido, parcela ou data), para valer a todas as compras dele (a regra mais específica vence; se o resumo disser que algumas "
+    "ficam por outra regra, ofereça um trecho mais específico); "
     "o bot mostra o resumo e pede a confirmação com botões. Não recomende comprar ativos."
 )
 

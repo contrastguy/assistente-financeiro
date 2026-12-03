@@ -144,3 +144,82 @@ def test_user_creates_and_removes_a_watch_by_chatting(conn):
     send(press("wr:1"))
     assert c.answers[-1] == "Vigia removido."
     assert conn.execute("select count(*) from watch_rules").fetchone()[0] == 0
+
+
+def _chat(conn):
+    c = Client()
+
+    def send(update, ai=None):
+        handle_update(conn, c, 7, update, TODAY, NOW, conn.commit, ai=ai)
+
+    return c, send
+
+
+def test_correction_that_learns_applies_to_history_and_respects_specific_rules(conn):
+    """Sherlock: 'o ifood é Alimentação' → resumo com o efeito real → Salvar → vale ao histórico todo."""
+    from fin.categories import add_rule
+    add_item(conn)
+    acc = add_account(conn)
+    add_tx(conn, acc, "2026-12-03", "IFOOD *PEDIDO 1", -4000, category="Shopping")
+    add_tx(conn, acc, "2026-12-04", "IFOOD *PEDIDO 2", -6000, category="Shopping")
+    add_tx(conn, acc, "2026-12-05", "IFOOD *MERCADO 9", -9000, category="Shopping")
+    add_tx(conn, acc, "2026-12-06", "PADARIA", -1000, category="Alimentação")
+    add_rule(conn, "ifood", "Compras")  # regra antiga, mesmo texto: a correção nova vence
+    add_rule(conn, "ifood *mercado", "Mercado")  # regra antiga MAIS específica: continua valendo
+    conn.commit()
+    c, send = _chat(conn)
+    send(msg("o ifood é Alimentação, não compras"), ScriptedAi(
+        ("Corrijo isso.", {"kind": "add_category_rule", "pattern": "ifood",
+                           "category": "Alimentação"})))
+    text, buttons = c.sent[-1]
+    assert "Casa com 3 lançamentos" in text
+    assert "Mudam de categoria: 2 (hoje em: Compras (2))." in text
+    assert "Continuam como estão por uma regra mais específica: 1." in text
+    assert conn.execute("select count(*) from category_rules").fetchone()[0] == 2  # nada gravado ainda
+    send(press(buttons[0][0][1]))
+    cats = dict(conn.execute("select description, category from v_transactions").fetchall())
+    assert cats == {"IFOOD *PEDIDO 1": "Alimentação", "IFOOD *PEDIDO 2": "Alimentação",
+                    "IFOOD *MERCADO 9": "Mercado", "PADARIA": "Alimentação"}
+    send(msg("/gastos 2026-12", 2))
+    assert "Alimentação: R$ 110,00" in c.sent[-1][0] and "Mercado: R$ 90,00" in c.sent[-1][0]
+
+
+def test_user_marks_a_card_as_not_mine_then_shared(conn):
+    """'o cartão da mãe não é meu' → fora de gastos, orçamento, faturas e avisos; depois 'metade é meu'."""
+    from fin.organizer.budget import budget_status
+    add_item(conn)
+    mine = add_account(conn, name="Meu cartão", type="CREDIT", subtype="CREDIT_CARD")
+    mom = add_account(conn, name="Cartão da mãe", type="CREDIT", subtype="CREDIT_CARD")
+    months = ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11"]
+    add_history(conn, mine, {m: {"Mercado": 40000} for m in months})
+    add_history(conn, mom, {m: {"Mercado": 60000} for m in months})
+    from tests.factories import add_bill
+    add_bill(conn, mom, "2026-12-22", 90000)
+    conn.commit()
+    c, send = _chat(conn)
+    cfg = VigiaConfig()
+    run_vigia(conn, NOW, cfg)  # base inicial (fatura da mãe vence em 2 dias: sai mesmo assim)
+    conn.commit()
+    assert budget_status(conn, "2026-12", TODAY).lines[0]["budget_cents"] == 100000
+
+    send(msg("o cartão da mãe não é meu"), ScriptedAi(
+        ("Marco como não seu.", {"kind": "set_account_share", "account": "cartão da mãe",
+                                 "weight_pct": 0})))
+    text, buttons = c.sent[-1]
+    assert "passa a NÃO SER SUA" in text and conn.execute(
+        "select count(*) from account_weights").fetchone()[0] == 0
+    send(press(buttons[0][0][1]))
+    assert budget_status(conn, "2026-12", TODAY).lines[0]["budget_cents"] == 40000  # orçamento só do meu
+    send(msg("/gastos 2026-11", 2))
+    assert "Mercado: R$ 400,00" in c.sent[-1][0]
+    send(msg("/faturas", 3))
+    assert c.sent[-1][0] == "Nenhuma fatura a vencer."
+    send(msg("/saldo", 4))
+    assert "Cartão da mãe [não é meu: fora dos gastos]" in c.sent[-1][0]
+
+    send(msg("na verdade metade é minha", 5), ScriptedAi(
+        ("Compartilhada.", {"kind": "set_account_share", "account": "Cartão da mãe",
+                            "weight_pct": 50})))
+    send(press(c.sent[-1][1][0][0][1]))
+    send(msg("/gastos 2026-11", 6))
+    assert "Mercado: R$ 700,00" in c.sent[-1][0]  # 400 + 50% de 600
