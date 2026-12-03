@@ -402,3 +402,34 @@ def test_mercado_command_refreshes_and_prints_with_dates(db_path, cli_runner, mo
     assert "[sgs: ok]" in r.output
     r2 = cli_runner.invoke(app, ["mercado", "--offline"])  # só o cache, sem rede
     assert r2.exit_code == 0 and "Selic meta" in r2.output and "[sgs" not in r2.output
+
+
+def _market_ready(db_path, cli_runner, monkeypatch):
+    from test_market import Http
+    monkeypatch.setattr(cli, "_market_http", lambda: Http())
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 2))
+    assert cli_runner.invoke(app, ["mercado"]).exit_code == 0
+
+
+def test_comparar_command(db_path, cli_runner, monkeypatch):
+    _market_ready(db_path, cli_runner, monkeypatch)
+    r = cli_runner.invoke(app, ["comparar", "10.000,50", "--meses", "12", "--cdb", "110"])
+    assert r.exit_code == 0, r.output
+    assert "Comparação para R$ 10.000,50 por 12 meses" in r.output and "CDB/RDB 110% do CDI" in r.output
+    assert "Premissas e fontes" in r.output
+
+
+def test_comparar_validates_input_and_missing_market(db_path, cli_runner, monkeypatch):
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 2))
+    r = cli_runner.invoke(app, ["comparar", "10000"])
+    assert r.exit_code == 1 and "fin mercado" in r.output
+    assert cli_runner.invoke(app, ["comparar", "abc"]).exit_code == 1
+    assert cli_runner.invoke(app, ["comparar", "100", "--meses", "0"]).exit_code == 1
+
+
+def test_metas_parcelas_reserva_commands_run_on_empty_db(db_path, cli_runner, monkeypatch):
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 2))
+    assert "ainda não tem metas" in cli_runner.invoke(app, ["metas"]).output
+    assert "Nenhuma compra parcelada" in cli_runner.invoke(app, ["parcelas"]).output
+    assert "3 meses de histórico" in cli_runner.invoke(app, ["reserva"]).output
+    assert cli_runner.invoke(app, ["reserva", "--alvo", "99"]).exit_code == 1

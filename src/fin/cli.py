@@ -193,6 +193,68 @@ def mercado(
         typer.echo(report.market_text(store.load_snapshot(conn, _today()), _now_utc()))
 
 
+def _reais_to_cents(text: str) -> int:
+    try:
+        cents = round(float(text.strip().replace(".", "").replace(",", ".")
+                            if "," in text else text.strip()) * 100)
+    except ValueError:
+        raise ValueError(f"valor inválido: {text!r}") from None
+    if cents <= 0:
+        raise ValueError("o valor deve ser maior que zero")
+    return cents
+
+
+@app.command()
+def metas() -> None:
+    """Mostra as metas com progresso, aporte necessário e data provável (como o /metas)."""
+    from fin.calc import goalproj
+    from fin.market import store
+    with _errors(), _open(load_db_path()) as conn:
+        typer.echo(goalproj.render_all(conn, store.load_snapshot(conn, _today()), _today()))
+
+
+@app.command()
+def parcelas() -> None:
+    """Compras parceladas em andamento e o compromisso dos próximos meses."""
+    from fin.calc import installments
+    with _errors(), _open(load_db_path()) as conn:
+        typer.echo(installments.render(installments.active(conn, _today()), _today()))
+
+
+@app.command()
+def comparar(
+    valor: Annotated[str, typer.Argument(help="Quanto, em reais (ex.: 10000 ou 10.000,50).")],
+    meses: Annotated[int, typer.Option("--meses", help="Prazo em meses (1 a 120).")] = 12,
+    cdb: Annotated[float | None, typer.Option("--cdb", help="% do CDI do CDB.")] = None,
+    lci: Annotated[float | None, typer.Option("--lci", help="% do CDI da LCI/LCA.")] = None,
+) -> None:
+    """Compara poupança, CDB, LCI/LCA e Tesouro pelo retorno líquido (dados do cache de mercado)."""
+    from fin.calc import compare as cmp
+    from fin.calc.scenarios import MissingMarketData
+    from fin.market import store
+    with _errors(), _open(load_db_path()) as conn:
+        if not 1 <= meses <= 120:
+            raise ValueError("o prazo vai de 1 a 120 meses")
+        snap = store.load_snapshot(conn, _today())
+        try:
+            typer.echo(cmp.render(snap, cmp.compare(snap, _reais_to_cents(valor), meses,
+                                                    cdb_pct=cdb, lci_pct=lci)))
+        except MissingMarketData as err:
+            raise ValueError(f"{err}; rode `fin mercado`") from None
+
+
+@app.command()
+def reserva(
+    alvo: Annotated[int, typer.Option("--alvo", help="Meses de referência (1 a 36).")] = 6,
+) -> None:
+    """Quantos meses do seu custo de vida o dinheiro de liquidez imediata cobre."""
+    from fin.calc import emergency
+    with _errors(), _open(load_db_path()) as conn:
+        if not 1 <= alvo <= 36:
+            raise ValueError("o alvo vai de 1 a 36 meses")
+        typer.echo(emergency.render(emergency.compute(conn, _today(), alvo)))
+
+
 def _ai_factory():
     """Fábrica do ClaudeCli; os testes a substituem."""
     from fin.chat.claude_cli import ClaudeCli
