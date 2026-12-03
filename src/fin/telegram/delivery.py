@@ -100,6 +100,25 @@ def _no_commit() -> None:
     pass
 
 
+_RESOLVED_SQL = """
+    SELECT COUNT(*), COALESCE(SUM(resolved), 0) FROM (
+        SELECT CASE WHEN a.rule = 'connection' AND a.target LIKE 'item:%' AND EXISTS (
+                   SELECT 1 FROM items i
+                    WHERE 'item:' || i.id = a.target
+                      AND (i.active = 0 OR i.health_level = 'OK'))
+               THEN 1 ELSE 0 END AS resolved
+          FROM alerts a WHERE a.outbox_id = ?)"""
+
+
+def _connection_resolved(conn: sqlite3.Connection, outbox_id: int) -> bool:
+    """True se a linha só carrega alertas de conexão de item que já voltou a OK (ou saiu).
+
+    Alerta de renovação de consentimento (`account:`) não conta: continua valendo.
+    """
+    total, resolved = conn.execute(_RESOLVED_SQL, (outbox_id,)).fetchone()
+    return total > 0 and total == resolved
+
+
 def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime,
                  commit: Callable[[], None] = _no_commit) -> int:
     """Envia as linhas devidas, em ordem de id; devolve quantas saíram.
@@ -122,7 +141,16 @@ def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: dateti
         " AND attempts < ? ORDER BY id", (_iso(now_utc), _MAX_ATTEMPTS)).fetchall()
     sent = 0
     for row_id, text, buttons_json in due:
-        buttons = ([[(b[0], b[1]) for b in r] for r in json.loads(buttons_json)]
+        if _connection_resolved(conn, row_id):
+            # Convenção (sem coluna nova): linha descartada = sent_at preenchido, sem
+            # telegram_message_id e com last_error "descartado...". alerts.status fica 'queued'.
+            conn.execute(
+                "UPDATE outbox SET sent_at = ?, last_error = ? WHERE id = ?",
+                (_iso(now_utc), "descartado: conexão já normalizada", row_id))
+            commit()
+            log.info("outbox %s: alerta de conexão já resolvido, descartado", row_id)
+            continue
+        buttons =([[(b[0], b[1]) for b in r] for r in json.loads(buttons_json)]
                    if buttons_json else None)
         parts = split_text(text)
         try:

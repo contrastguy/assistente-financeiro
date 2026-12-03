@@ -202,3 +202,66 @@ def test_digest_keyboard_capped_at_100_buttons(conn):
     assert len(labels) == 100 and labels[-1] == "🔕 100"
     assert all(len(r) <= 8 for r in rows)
     assert "120 itens" in text and "120. t119" in text
+
+
+# --- E2 Task 0: alerta de conexão já resolvido não é entregue ---
+
+def _conn_alert(conn, item_id, rule="connection", target=None, key=None):
+    from tests.factories import add_item  # noqa: F401  (garante o módulo importável)
+    ob = _outbox(conn, f"⚠️ Conexão {item_id}")
+    conn.execute(
+        "INSERT INTO alerts(key, rule, target, urgency, text, status, silenceable, created_at,"
+        " outbox_id) VALUES (?, ?, ?, 'urgent', 'x', 'queued', 0, ?, ?)",
+        (key or f"conn:{item_id}:2026-11-30", rule, target or f"item:{item_id}",
+         "2026-11-30T10:00:00+00:00", ob))
+    return ob
+
+
+def test_resolved_connection_alert_is_discarded(conn):
+    from tests.factories import add_item
+    add_item(conn, "it1", level="ERRO", message="sem resposta")
+    ob = _conn_alert(conn, "it1")
+    conn.execute("UPDATE items SET health_level='OK' WHERE id='it1'")
+    c = FakeClient()
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
+    assert c.calls == []
+    row = conn.execute("SELECT sent_at, telegram_message_id, last_error FROM outbox WHERE id=?",
+                       (ob,)).fetchone()
+    assert row[0] is not None and row[1] is None and "descartado" in row[2]
+
+
+def test_unresolved_connection_alert_is_sent(conn):
+    from tests.factories import add_item
+    add_item(conn, "it1", level="ERRO")
+    _conn_alert(conn, "it1")
+    c = FakeClient()
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 1
+
+
+def test_connwarn_resolved_and_inactive_item_discarded(conn):
+    from tests.factories import add_item
+    add_item(conn, "it1", level="OK")
+    add_item(conn, "it2", level="ERRO", active=0)
+    _conn_alert(conn, "it1", key="connwarn:it1:w")
+    _conn_alert(conn, "it2")
+    c = FakeClient()
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 0
+    assert c.calls == []
+
+
+def test_renewal_alert_is_not_discarded_when_item_ok(conn):
+    from tests.factories import add_item
+    add_item(conn, "it1", level="OK")
+    _conn_alert(conn, "it1", key="renew:1:w", target="account:1")
+    c = FakeClient()
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 1
+
+
+def test_discard_does_not_block_other_rows(conn):
+    from tests.factories import add_item
+    add_item(conn, "it1", level="OK")
+    _conn_alert(conn, "it1")
+    _outbox(conn, "inventário")
+    c = FakeClient()
+    assert flush_outbox(conn, c, 7, utc(10, 12)) == 1
+    assert [x["text"] for x in c.calls] == ["inventário"]
