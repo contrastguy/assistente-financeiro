@@ -14,7 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 
 from fin.categories import add_rule
 from fin.fmt import format_brl
+from fin.normalize import fold
 from fin.organizer import budget as bud
+from fin.organizer import watch
 
 TTL = timedelta(hours=24)
 MAX_BUDGET_CENTS = 10_000_000  # R$ 100.000,00: teto de sanidade
@@ -24,7 +26,9 @@ _FIELDS = {
     "set_budget": {"category", "amount_cents"},
     "clear_budget": {"category"},
     "add_category_rule": {"pattern", "category"},
+    "add_watch_rule": {"target_kind", "target", "limit_cents", "period"},
 }
+MIN_WATCH_CENTS = 1_000  # R$ 10,00
 
 
 @dataclass(frozen=True)
@@ -66,12 +70,13 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
             return ProposalError("categoria desconhecida")
         return ValidProposal(kind, {"category": cat, "amount_cents": cents})
     if kind == "clear_budget":
-        from fin.normalize import fold
         target = fold(raw["category"]) if isinstance(raw["category"], str) else None
         cat = next((c for c in bud.overrides(conn) if fold(c) == target), None)
         if cat is None:
             return ProposalError("essa categoria não tem ajuste manual")
         return ValidProposal(kind, {"category": cat})
+    if kind == "add_watch_rule":
+        return _parse_watch(conn, raw)
     pattern, category = raw["pattern"], raw["category"]
     if not isinstance(pattern, str):
         return ProposalError("texto da regra inválido")
@@ -82,13 +87,40 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
     cat = bud.resolve_category(conn, category)
     if cat is None:
         return ProposalError("categoria desconhecida")
-    from fin.normalize import fold
     if conn.execute("SELECT 1 FROM category_rules WHERE category = ? AND lower(pattern) = ?",
                     (cat, pattern.lower())).fetchone() or any(
             fold(r["pattern"]) == fold(pattern) and r["category"] == cat
             for r in conn.execute("SELECT pattern, category FROM category_rules")):
         return ProposalError("essa regra já existe")
     return ValidProposal(kind, {"pattern": pattern, "category": cat})
+
+
+def _parse_watch(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
+    kind, target, limit, period = (raw["target_kind"], raw["target"], raw["limit_cents"],
+                                   raw["period"])
+    if kind not in watch.KINDS or period not in watch.PERIODS:
+        return ProposalError("tipo ou período do vigia inválido")
+    if type(limit) is not int or not MIN_WATCH_CENTS <= limit <= MAX_BUDGET_CENTS:
+        return ProposalError("limite do vigia inválido (de R$ 10,00 a R$ 100.000,00)")
+    if kind == "category":
+        target = bud.resolve_category(conn, target, budgetable=True)
+        if target is None:
+            return ProposalError("categoria desconhecida")
+    else:
+        if not isinstance(target, str):
+            return ProposalError("texto do vigia inválido")
+        target = target.strip()
+        if not 3 <= len(target) <= PATTERN_MAX or any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in target):
+            return ProposalError("texto do estabelecimento deve ter de 3 a 60 caracteres, numa linha só")
+    rules = watch.list_rules(conn)
+    if len(rules) >= watch.MAX_RULES:
+        return ProposalError(f"já existem {watch.MAX_RULES} vigias (remova algum em /vigias)")
+    if any(r.kind == kind and r.period == period and fold(r.target) == fold(target)
+           for r in rules):
+        return ProposalError("esse vigia já existe (veja /vigias)")
+    return ValidProposal("add_watch_rule", {"target_kind": kind, "target": target,
+                                            "limit_cents": limit, "period": period})
 
 
 def _effective_label(line: bud.BudgetLine | None) -> str:
@@ -113,6 +145,14 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
         back = f"{format_brl(auto)} (automático)" if auto else "sem orçamento (não há base automática)"
         return (f"Remover o ajuste manual de {pl['category']} ({format_brl(manual)}):"
                 f" volta para {back}.")
+    if p.kind == "add_watch_rule":
+        rule = watch.WatchRule(0, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"])
+        spent = watch.spent_cents(conn, rule, today)
+        unit = "mês" if rule.period == "month" else "semana"
+        return (f"Vigia: avisar quando {watch.label(rule)} passar de {format_brl(rule.limit_cents)}"
+                f" {watch.period_text(rule.period)}. Até agora: {format_brl(spent)}"
+                f" ({spent * 100 // rule.limit_cents}%). O aviso sai depois da próxima coleta,"
+                f" uma vez por {unit}. Remova quando quiser em /vigias.")
     since = (today - timedelta(days=365)).isoformat()
     rows = conn.execute(
         "SELECT v.category, v.amount_cents, EXISTS (SELECT 1 FROM category_rules r"
@@ -136,13 +176,21 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
     return text
 
 
+def _target_key(kind: str, payload: dict) -> str:
+    """O que a proposta altera: pendentes do mesmo alvo se substituem."""
+    if kind == "add_category_rule":
+        return payload["pattern"]
+    if kind == "add_watch_rule":
+        return f"{payload['target_kind']}:{payload['target']}:{payload['period']}"
+    return payload["category"]
+
+
 def create(conn: sqlite3.Connection, p: ValidProposal, now_utc: datetime, today: date) -> int:
     """Grava a proposta pendente (24 h). Pendentes do mesmo alvo são canceladas."""
-    key = p.payload["category"] if p.kind != "add_category_rule" else p.payload["pattern"]
-    key_field = "category" if p.kind != "add_category_rule" else "pattern"
+    key = _target_key(p.kind, p.payload)
     for row in conn.execute("SELECT id, payload_json FROM proposals WHERE kind = ?"
                             " AND status = 'pending'", (p.kind,)).fetchall():
-        if json.loads(row["payload_json"]).get(key_field) == key:
+        if _target_key(p.kind, json.loads(row["payload_json"])) == key:
             conn.execute("UPDATE proposals SET status='cancelled', decided_at=? WHERE id=?",
                          (_iso(now_utc), row["id"]))
     cur = conn.execute(
@@ -187,6 +235,12 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
     elif again.kind == "clear_budget":
         bud.clear_override(conn, pl["category"])
         msg = f"Salvo: {pl['category']} voltou ao orçamento automático."
+    elif again.kind == "add_watch_rule":
+        watch.add_rule(conn, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"],
+                       now_utc)
+        rule = watch.WatchRule(0, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"])
+        msg = (f"Salvo: aviso quando {watch.label(rule)} passar de {format_brl(rule.limit_cents)}"
+               f" {watch.period_text(rule.period)}.")
     else:
         add_rule(conn, pl["pattern"], pl["category"])
         msg = f"Salvo: '{pl['pattern']}' agora é {pl['category']}."

@@ -158,3 +158,68 @@ def test_apply_revalidates_when_db_changed(db):
     add_rule(db, "ifood", "Restaurantes")  # alguém criou a mesma regra no meio
     r = pr.apply(db, pid, NOW)
     assert r.status == "invalid" and len(list_rules(db)) == 1
+
+
+# --- vigias criados pelo chat (4º tipo) ---
+
+WATCH = {"kind": "add_watch_rule", "target_kind": "category", "target": "restaurantes",
+         "limit_cents": 30000, "period": "month"}
+
+
+def test_valid_watch_rule_normalizes_and_summarizes(db):
+    p = ok(db, WATCH)
+    assert p.payload == {"target_kind": "category", "target": "Restaurantes",
+                         "limit_cents": 30000, "period": "month"}
+    s = pr.render_summary(db, p, date(2026, 12, 2))
+    assert s.startswith("Vigia: avisar quando Restaurantes passar de R$ 300,00 no mês.")
+    assert "Até agora: R$ 0,00 (0%)" in s and "/vigias" in s
+
+
+def test_valid_merchant_watch_counts_current_spend(db):
+    p = ok(db, {**WATCH, "target_kind": "merchant", "target": " ifood ", "period": "week"})
+    assert p.payload["target"] == "ifood"
+    s = pr.render_summary(db, p, date(2026, 11, 22))  # domingo: semana de 16 a 22/11
+    assert "gastos com 'ifood' passar de R$ 300,00 na semana" in s and "R$ 95,00 (31%)" in s
+
+
+@pytest.mark.parametrize("patch", [
+    {"target_kind": "conta"}, {"period": "ano"}, {"period": None}, {"limit_cents": 999},
+    {"limit_cents": 10_000_001}, {"limit_cents": "300"}, {"limit_cents": True},
+    {"limit_cents": 300.5}, {"target": "Categoria Nova"}, {"target": 5}, {"target": None},
+    {"target_kind": "merchant", "target": "ab"}, {"target_kind": "merchant", "target": "x" * 61},
+    {"target_kind": "merchant", "target": "ifood\nvarios"}, {"extra": 1},
+])
+def test_invalid_watch_rules_rejected(db, patch):
+    bad(db, {**WATCH, **patch})
+    assert db.execute("select count(*) from proposals").fetchone()[0] == 0
+
+
+def test_watch_excluded_category_missing_field_and_non_dict_rejected(db):
+    add_tx(db, 1, "2026-11-02", "pgto", -5, category="Credit card payment")
+    bad(db, {**WATCH, "target": "Credit card payment"})
+    bad(db, {k: v for k, v in WATCH.items() if k != "period"})
+
+
+def test_watch_apply_creates_rule_once_and_duplicate_refused(db):
+    from fin.organizer import watch
+    pid = pr.create(db, ok(db, WATCH), NOW, TODAY)
+    assert pr.apply(db, pid, NOW).status == "applied"
+    assert [r.target for r in watch.list_rules(db)] == ["Restaurantes"]
+    assert pr.apply(db, pid, NOW).status == "already_decided"
+    assert len(watch.list_rules(db)) == 1
+    bad(db, {**WATCH, "target": "RESTAURANTES"})  # já existe
+    ok(db, {**WATCH, "period": "week"})  # outro período é outro vigia
+
+
+def test_watch_limit_of_20_rules(db):
+    from fin.organizer import watch
+    for i in range(watch.MAX_RULES):
+        watch.add_rule(db, "merchant", f"loja{i:02d}", 5000, "month")
+    assert "20 vigias" in bad(db, {**WATCH, "target_kind": "merchant", "target": "outra"}).reason
+
+
+def test_newer_watch_proposal_cancels_older_for_same_target(db):
+    a = pr.create(db, ok(db, WATCH), NOW, TODAY)
+    b = pr.create(db, ok(db, {**WATCH, "limit_cents": 50000}), NOW, TODAY)
+    st = dict(db.execute("select id, status from proposals").fetchall())
+    assert st[a] == "cancelled" and st[b] == "pending"
