@@ -78,7 +78,8 @@ def test_budget_excluded_category_refused(db):
 def test_summary_set_budget_is_code_generated(db):
     p = ok(db, {"kind": "set_budget", "category": "Restaurantes", "amount_cents": 80000})
     assert pr.render_summary(db, p, TODAY) == (
-        "Orçamento de Restaurantes: de R$ 640,00 (automático) para R$ 800,00 (ajuste manual).")
+        "Orçamento de Restaurantes: de R$ 640,00 (automático) para R$ 800,00 (ajuste manual)."
+        " Vale todo mês até você desfazer.")
 
 
 def test_summary_rule_counts_and_covered_warning(db):

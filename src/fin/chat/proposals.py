@@ -105,7 +105,8 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
         before = bud.effective_budget(conn, today).get(pl["category"])
         after = ("sem orçamento nessa categoria" if pl["amount_cents"] == 0
                  else f"{format_brl(pl['amount_cents'])} (ajuste manual)")
-        return f"Orçamento de {pl['category']}: de {_effective_label(before)} para {after}."
+        return (f"Orçamento de {pl['category']}: de {_effective_label(before)} para {after}."
+                " Vale todo mês até você desfazer.")
     if p.kind == "clear_budget":
         manual = bud.overrides(conn)[pl["category"]]
         auto = bud.auto_budget(conn, today).get(pl["category"])
