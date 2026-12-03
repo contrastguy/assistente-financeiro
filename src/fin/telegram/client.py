@@ -87,3 +87,12 @@ class TelegramClient:
 
     def answer_callback(self, callback_id: str, text: str) -> None:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        self._call("sendChatAction", {"chat_id": chat_id, "action": action})
+
+    def edit_message_reply_markup(self, chat_id: int, message_id: int) -> None:
+        """Tira os botões de uma mensagem (teclado vazio)."""
+        self._call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
+

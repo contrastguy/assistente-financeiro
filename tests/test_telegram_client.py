@@ -92,3 +92,25 @@ def test_429_exposes_retry_after(respx_mock, client):
 
 def test_repr_hides_token(client):
     assert "TOKEN123" not in repr(client)
+
+
+# --- E2 Task 6 ---
+
+def test_send_chat_action_and_remove_buttons():
+    import json
+
+    import httpx
+    import respx
+
+    from fin.telegram.client import TelegramClient
+    with respx.mock(base_url="https://api.telegram.org") as mock:
+        a = mock.post("/botTOKEN123:abc/sendChatAction").mock(
+            return_value=httpx.Response(200, json={"ok": True, "result": True}))
+        e = mock.post("/botTOKEN123:abc/editMessageReplyMarkup").mock(
+            return_value=httpx.Response(200, json={"ok": True, "result": True}))
+        c = TelegramClient("TOKEN123:abc")
+        c.send_chat_action(7, "typing")
+        c.edit_message_reply_markup(7, 9)
+        assert json.loads(a.calls[0].request.content) == {"chat_id": 7, "action": "typing"}
+        assert json.loads(e.calls[0].request.content) == {
+            "chat_id": 7, "message_id": 9, "reply_markup": {"inline_keyboard": []}}

@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fin.telegram.handlers import handle_update
 from tests.factories import add_account, add_item, add_tx
@@ -11,12 +11,20 @@ class FakeClient:
     def __init__(self):
         self.sent = []
         self.answers = []
+        self.cleared = []
+        self.fail_answer = False
+
+    def edit_message_reply_markup(self, chat_id, message_id):
+        self.cleared.append((chat_id, message_id))
 
     def send_message(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text))
         return 1
 
     def answer_callback(self, callback_id, text):
+        if self.fail_answer:
+            from fin.telegram.client import TelegramError
+            raise TelegramError("answerCallbackQuery", 500, "boom")
         self.answers.append((callback_id, text))
 
 
@@ -182,3 +190,62 @@ def test_orcamento_invalid_month_and_no_history_and_help(conn):
     assert run(conn, msg("/orcamento 2026-13")).sent[0][1] == "Mês inválido. Use /orcamento AAAA-MM."
     assert "histórico suficiente" in run(conn, msg("/orcamento")).sent[0][1]
     assert "/orcamento" in run(conn, msg("/ajuda")).sent[0][1]
+
+
+# --- E2 Task 6: botões Salvar / Cancelar ---
+
+def _proposal(conn, kind="set_budget", **payload):
+    from fin.chat import proposals as pr
+    _history(conn)
+    raw = {"kind": kind, **(payload or {"category": "Restaurantes", "amount_cents": 80000})}
+    return pr.create(conn, pr.parse_proposal(conn, raw), NOW, TODAY)
+
+
+def test_save_button_writes_once_and_clears_buttons(conn):
+    from fin.organizer.budget import overrides
+    pid = _proposal(conn)
+    c = run(conn, cb(f"pr:ok:{pid}"))
+    assert overrides(conn) == {"Restaurantes": 80000}
+    assert "Salvo" in c.answers[0][1] and c.cleared == [(7, 9)]
+    c2 = run(conn, cb(f"pr:ok:{pid}"))
+    assert "já foi decidida" in c2.answers[0][1] and overrides(conn) == {"Restaurantes": 80000}
+
+
+def test_cancel_button(conn):
+    from fin.organizer.budget import overrides
+    pid = _proposal(conn)
+    c = run(conn, cb(f"pr:no:{pid}"))
+    assert c.answers[0][1] == "Cancelado." and overrides(conn) == {}
+    assert "já foi decidida" in run(conn, cb(f"pr:ok:{pid}")).answers[0][1]
+
+
+def test_expired_proposal_button(conn):
+    from fin.chat import proposals as pr
+    from fin.organizer.budget import overrides
+    pid = _proposal(conn)
+    c = FakeClient()
+    handle_update(conn, c, 7, cb(f"pr:ok:{pid}"), TODAY, NOW + pr.TTL + timedelta(minutes=1))
+    assert "expirou" in c.answers[0][1] and overrides(conn) == {}
+
+
+def test_garbage_proposal_ids_write_nothing(conn):
+    for data in ("pr:ok:abc", "pr:ok:", "pr:xx:1", "pr:ok:1:2", "pr:ok:999", "pr:no:-1"):
+        c = run(conn, cb(data))
+        assert len(c.answers) == 1
+    assert conn.execute("select count(*) from budget_overrides").fetchone()[0] == 0
+
+
+def test_proposal_callback_from_other_chat_ignored(conn):
+    from fin.organizer.budget import overrides
+    pid = _proposal(conn)
+    c = run(conn, cb(f"pr:ok:{pid}", chat=999))
+    assert c.answers == [] and c.cleared == [] and overrides(conn) == {}
+
+
+def test_proposal_survives_answer_callback_failure(conn):
+    from fin.organizer.budget import overrides
+    pid = _proposal(conn)
+    c = FakeClient()
+    c.fail_answer = True
+    handle_update(conn, c, 7, cb(f"pr:ok:{pid}"), TODAY, NOW)
+    assert overrides(conn) == {"Restaurantes": 80000}

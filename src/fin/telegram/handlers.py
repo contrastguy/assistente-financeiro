@@ -12,6 +12,7 @@ from datetime import date, datetime
 
 from fin import queries
 from fin.cli import _MONTH_RE
+from fin.chat import proposals
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
 from fin.organizer.budget import budget_status
@@ -133,6 +134,18 @@ def _suppress(conn: sqlite3.Connection, data: str, now_utc: datetime) -> str:
     return "Ok, não aviso mais sobre isso."
 
 
+def _decide_proposal(conn: sqlite3.Connection, data: str, now_utc: datetime) -> str:
+    """Botão Salvar (`pr:ok:<id>`) ou Cancelar (`pr:no:<id>`). Id lixo não grava nada."""
+    parts = data.split(":")
+    if len(parts) != 3 or parts[1] not in ("ok", "no") or not parts[2].isdigit():
+        return "Proposta inválida."
+    proposal_id = int(parts[2])
+    if parts[1] == "no":
+        return ("Cancelado." if proposals.cancel(conn, proposal_id, now_utc)
+                else "Essa proposta já foi decidida ou expirou.")
+    return proposals.apply(conn, proposal_id, now_utc).message
+
+
 def _no_commit() -> None:
     pass
 
@@ -170,3 +183,18 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
                 # o silêncio já vale; só a confirmação no Telegram falhou (sem texto, sem token)
                 log.warning("answerCallbackQuery falhou (%s status=%s); silêncio mantido",
                             type(err).__name__, err.status)
+        elif data.startswith("pr:"):
+            reply = _decide_proposal(conn, data, now_utc)
+            commit()
+            try:
+                client.answer_callback(query["id"], reply[:200])
+            except TelegramError as err:
+                # a decisão já foi gravada; só a confirmação no Telegram falhou
+                log.warning("answerCallbackQuery falhou (%s status=%s); decisão mantida",
+                            type(err).__name__, err.status)
+            message_id = query["message"].get("message_id")
+            if message_id is not None:  # melhor esforço: tira os botões já usados
+                try:
+                    client.edit_message_reply_markup(chat_id, message_id)
+                except TelegramError:
+                    pass
