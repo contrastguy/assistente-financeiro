@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from fin.categories import add_rule
+from fin.chat.mask import clean_description
 from fin.fmt import format_brl
 from fin.normalize import fold
 from fin.organizer import budget as bud
@@ -153,27 +154,46 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
                 f" {watch.period_text(rule.period)}. Até agora: {format_brl(spent)}"
                 f" ({spent * 100 // rule.limit_cents}%). O aviso sai depois da próxima coleta,"
                 f" uma vez por {unit}. Remova quando quiser em /vigias.")
+    return _rule_summary(conn, pl, today)
+
+
+def _rule_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
+    """Efeito REAL da regra nova (precedência: mais específica vence; empate, a mais recente)."""
     since = (today - timedelta(days=365)).isoformat()
-    rows = conn.execute(
-        "SELECT v.category, v.amount_cents, EXISTS (SELECT 1 FROM category_rules r"
-        " WHERE r.pattern <> '' AND instr(fold(v.description), fold(r.pattern)) > 0) AS covered"
-        " FROM v_transactions v WHERE v.date >= ? AND instr(fold(v.description), fold(?)) > 0",
-        (since, pl["pattern"])).fetchall()
-    head = f"Regra: descrição contendo '{pl['pattern']}' → categoria {pl['category']}."
+    pattern, category = fold(pl["pattern"]), pl["category"]
+    rows = [r for r in conn.execute(
+        "SELECT v.description, v.category, v.amount_cents FROM v_transactions v"
+        " WHERE v.date >= ? ORDER BY v.date DESC, v.id DESC", (since,)) if pattern in fold(r["description"])]
+    head = f"Regra: descrição contendo '{pl['pattern']}' → categoria {category}."
     if not rows:
         return head + " Nenhum lançamento dos últimos 12 meses casa com esse texto (vale daqui pra frente)."
-    spent = sum(-r["amount_cents"] for r in rows if r["amount_cents"] < 0)
-    by_cat: dict[str, int] = {}
+    others = [fold(r["pattern"]) for r in conn.execute(
+        "SELECT pattern FROM category_rules WHERE pattern <> ''")]
+    changed: dict[str, int] = {}
+    same = blocked = 0
     for r in rows:
-        by_cat[r["category"]] = by_cat.get(r["category"], 0) + 1
-    where = ", ".join(f"{c} ({n})" for c, n in sorted(by_cat.items(), key=lambda kv: -kv[1])[:3])
-    text = (f"{head} Afeta {len(rows)} lançamentos dos últimos 12 meses"
-            f" ({format_brl(spent)} em gastos); hoje estão em: {where}.")
-    covered = sum(1 for r in rows if r["covered"])
-    if covered:
-        text += (f" Atenção: {covered} deles já são cobertos por outra regra, que continua"
-                 " valendo (vale a regra mais antiga).")
-    return text
+        desc = fold(r["description"])
+        strongest = max((len(o) for o in others if o in desc), default=-1)
+        if len(pattern) < strongest:
+            blocked += 1  # outra regra mais específica já decide esse lançamento
+        elif fold(r["category"]) == fold(category):
+            same += 1
+        else:
+            changed[r["category"]] = changed.get(r["category"], 0) + 1
+    spent = sum(-r["amount_cents"] for r in rows if r["amount_cents"] < 0)
+    parts = [f"Casa com {len(rows)} lançamentos dos últimos 12 meses ({format_brl(spent)} em gastos)."]
+    if changed:
+        where = ", ".join(f"{c} ({n})" for c, n in sorted(changed.items(), key=lambda kv: -kv[1])[:3])
+        parts.append(f"Mudam de categoria: {sum(changed.values())} (hoje em: {where}).")
+    if same:
+        parts.append(f"Já estão em {category}: {same}.")
+    if blocked:
+        parts.append(f"Continuam como estão por uma regra mais específica: {blocked}.")
+    examples = list(dict.fromkeys(clean_description(r["description"], 40) for r in rows))[:3]
+    parts.append("Exemplos: " + "; ".join(examples) + ".")
+    if len(rows) > 50 or len({r["category"] for r in rows}) >= 5:
+        parts.append("Atenção: texto muito amplo, confira os exemplos antes de salvar.")
+    return head + " " + " ".join(parts)
 
 
 def _target_key(kind: str, payload: dict) -> str:

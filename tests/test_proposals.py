@@ -82,14 +82,47 @@ def test_summary_set_budget_is_code_generated(db):
         " Vale todo mês até você desfazer.")
 
 
-def test_summary_rule_counts_and_covered_warning(db):
+def test_summary_rule_effect_counts_and_examples(db):
     p = ok(db, {"kind": "add_category_rule", "pattern": "IFOOD", "category": "Restaurantes"})
     s = pr.render_summary(db, p, TODAY)
-    assert "Afeta 3 lançamentos" in s and "R$ 95,00 em gastos" in s
-    assert "Compras (2)" in s and "Atenção" not in s
+    assert "Casa com 3 lançamentos" in s and "R$ 95,00 em gastos" in s
+    assert "Mudam de categoria: 3 (hoje em: Compras (2), Sem categoria (1))." in s
+    assert "Exemplos: iFood pedido 3; IFOOD *PEDIDO 2; IFOOD *PEDIDO 1." in s
+    assert "Atenção" not in s
+
+
+def test_summary_rule_more_specific_old_rule_blocks_and_same_category_counts(db):
     from fin.categories import add_rule
-    add_rule(db, "pedido 1", "Compras")
-    assert "Atenção: 1 deles" in pr.render_summary(db, p, TODAY)
+    add_rule(db, "pedido 1", "Compras")  # mais específica que 'ifood'? não: 8 > 5, sim
+    add_tx(db, 1, "2026-11-23", "IFOOD *RESTAURANTE X", -1000, category="Restaurantes")
+    p = ok(db, {"kind": "add_category_rule", "pattern": "IFOOD", "category": "Restaurantes"})
+    s = pr.render_summary(db, p, TODAY)
+    assert "Continuam como estão por uma regra mais específica: 1." in s
+    assert "Já estão em Restaurantes: 1." in s and "Mudam de categoria: 2" in s
+
+
+def test_summary_rule_equal_text_older_rule_is_overridden_by_newer(db):
+    from fin.categories import add_rule
+    add_rule(db, "ifood", "Compras")
+    p = ok(db, {"kind": "add_category_rule", "pattern": "ifood", "category": "Restaurantes"})
+    s = pr.render_summary(db, p, TODAY)
+    assert "Mudam de categoria: 3" in s and "mais específica" not in s
+
+
+def test_summary_rule_applied_really_changes_the_view_as_announced(db):
+    pid = pr.create(db, ok(db, {"kind": "add_category_rule", "pattern": "IFOOD",
+                                "category": "Restaurantes"}), NOW, TODAY)
+    assert pr.apply(db, pid, NOW).status == "applied"
+    cats = [r[0] for r in db.execute(
+        "select category from v_transactions where description like '%FOOD%' or description like '%Food%'")]
+    assert set(cats) == {"Restaurantes"}
+
+
+def test_summary_rule_too_broad_warns(db):
+    for i in range(60):
+        add_tx(db, 1, "2026-11-10", f"LOJA {i}", -100, category="Compras")
+    p = ok(db, {"kind": "add_category_rule", "pattern": "LOJA", "category": "Restaurantes"})
+    assert "texto muito amplo" in pr.render_summary(db, p, TODAY)
 
 
 def test_summary_rule_no_match(db):

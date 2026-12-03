@@ -123,3 +123,8 @@ def test_snapshot_lists_watch_rules_and_schema_knows_the_type(conn):
     assert "VIGIAS DO USUÁRIO" in s and "- Restaurantes: R$ 0,00 de R$ 500,00 no mês" in s
     assert "add_watch_rule" in cx.RESPONSE_SCHEMA["properties"]["proposal"]["description"]
     assert "me avise se delivery passar de R$ 300" in cx.SYSTEM_PROMPT
+
+
+def test_system_prompt_teaches_category_correction_to_propagate():
+    assert "corrigir a categoria de uma compra" in cx.SYSTEM_PROMPT
+    assert "trecho ESTÁVEL" in cx.SYSTEM_PROMPT
