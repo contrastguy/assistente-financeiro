@@ -8,14 +8,18 @@ import calendar
 import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from fin import queries
+from fin.calc import goalproj, installments
 from fin.cli import _MONTH_RE
 from fin.chat import proposals
 from fin.chat import service as chat_service
 from fin.fmt import br_date, format_brl
+from fin.market import report as market_report
+from fin.market import store as market_store
 from fin.normalize import local_date
+from fin.organizer import goals as G
 from fin.organizer import watch
 from fin.organizer.budget import budget_status
 from fin.telegram.client import TelegramError
@@ -31,6 +35,10 @@ AJUDA = (
     "/faturas - faturas de cartão a vencer\n"
     "/orcamento [AAAA-MM] - gasto do mês contra o orçamento\n"
     "/vigias - seus avisos de limite (criados na conversa) e como removê-los\n"
+    "/metas - suas metas, progresso, aporte necessário e data provável\n"
+    "/parcelas - compras parceladas em andamento e o que já está comprometido\n"
+    "/cartoes - cartões de cada conta de cartão (para marcar um adicional como não seu)\n"
+    "/mercado - CDI, Selic, IPCA, Focus e Tesouro, com a data de cada fonte\n"
     "/status - saúde das conexões\n"
     "/ajuda - esta lista"
 )
@@ -108,7 +116,37 @@ def _status(conn: sqlite3.Connection) -> str:
     return "\n".join(lines) or "Nenhuma conexão ativa."
 
 
-def _command(conn: sqlite3.Connection, text: str, today: date) -> str:
+def _metas(conn: sqlite3.Connection, today: date) -> str:
+    text = goalproj.render_all(conn, market_store.load_snapshot(conn, today), today)
+    if G.list_goals(conn):
+        text += "\nPara criar, mudar ou remover uma meta, diga na conversa (eu mostro e você confirma)."
+    return text
+
+
+def _cartoes(conn: sqlite3.Connection, today: date) -> str:
+    cards = queries.cards(conn, today)
+    untagged = queries.cards_untagged_cents(conn, today)
+    if not cards:
+        return ("Ainda não identifiquei o final dos cartões (a Pluggy informa a cada sincronização;"
+                " aparece nas próximas coletas).")
+    labels = queries.account_labels(conn)
+    lines = ["Cartões por final (gasto deste mês, sem pagamento de fatura):"]
+    last = None
+    for c in cards:
+        if c["account_id"] != last:
+            lines.append(f"{labels.get(c['account_id'], '?')}:")
+            last = c["account_id"]
+        shops = ", ".join(c["merchants"]) or "sem compras recentes"
+        lines.append(f"- {c['alias']} (final {c['tail']}): {format_brl(c['month_cents'])}"
+                     f"{queries.weight_tag(c['weight_pct'])}; compras: {shops}")
+    if untagged:
+        lines.append(f"Ainda sem final identificado neste mês: {format_brl(untagged)}.")
+    lines.append("Para marcar um adicional como não seu, diga na conversa, por exemplo: \"o cartão"
+                 " final 1234 não é meu\".")
+    return "\n".join(lines)
+
+
+def _command(conn: sqlite3.Connection, text: str, today: date, now_utc: datetime | None = None) -> str:
     parts = text.split()
     cmd = parts[0].split("@")[0].lower()
     if cmd in ("/start", "/ajuda"):
@@ -123,6 +161,15 @@ def _command(conn: sqlite3.Connection, text: str, today: date) -> str:
         return _status(conn)
     if cmd == "/orcamento":
         return _orcamento(conn, parts[1] if len(parts) > 1 else None, today)
+    if cmd == "/metas":
+        return _metas(conn, today)
+    if cmd == "/parcelas":
+        return installments.render(installments.active(conn, today), today)
+    if cmd == "/cartoes":
+        return _cartoes(conn, today)
+    if cmd == "/mercado":
+        return market_report.market_text(market_store.load_snapshot(conn, today),
+                                         now_utc or datetime.now(timezone.utc))
     return LIVRE
 
 
@@ -227,7 +274,7 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
             client.send_message(chat_id, body, buttons)
             return
         if text.startswith("/") or ai is None:
-            reply = _command(conn, text, today) if text.startswith("/") else LIVRE
+            reply = _command(conn, text, today, now_utc) if text.startswith("/") else LIVRE
             client.send_message(chat_id, reply)
             return
         _free_text(conn, client, chat_id, ai, text, today, now_utc, commit)

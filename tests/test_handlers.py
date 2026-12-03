@@ -361,3 +361,66 @@ def test_saldo_disambiguates_duplicate_names_and_tags_weights(conn):
     assert "Banco X (conta corrente): R$ 0,00" in lines
     assert "Banco X (poupança) [compartilhado: 30% é meu]: R$ 0,00" in lines
     assert "Cartão da mãe [não é meu: fora dos gastos]: R$ 0,00" in lines
+
+
+def _e3_world(conn):
+    from test_market import Http
+    from fin.market import refresh
+    from fin.organizer import goals as G
+    add_item(conn)
+    card = add_account(conn, name="Cartão", type="CREDIT", subtype="CREDIT_CARD")
+    sav = add_account(conn, name="Poupança", subtype="SAVINGS_ACCOUNT")
+    conn.execute("UPDATE accounts SET balance_cents = 300000 WHERE id = ?", (sav,))
+    for d, desc, cents, tail, n in [("2026-11-05", "NETFLIX", -5000, "1234", None),
+                                    ("2026-11-06", "LOJA X Parcela 2/6", -10000, "8670", 2)]:
+        t = add_tx(conn, card, d, desc, cents, category="Compras",
+                   total_installments=6 if n else None, installment_number=n)
+        conn.execute("INSERT INTO transaction_cards VALUES (?, ?)", (t, tail))
+    refresh.refresh(conn, NOW, date(2026, 12, 2), Http())
+    G.upsert(conn, "Viagem", 1_000_000, "2027-12", None, 1, [sav], NOW)
+
+
+def test_new_commands_listed_in_help(conn):
+    text = run(conn, msg("/ajuda")).sent[0][1]
+    for cmd in ("/metas", "/parcelas", "/cartoes", "/mercado"):
+        assert cmd in text
+
+
+def test_mercado_command_shows_sources_and_dates(conn):
+    _e3_world(conn)
+    c = FakeClient()
+    handle_update(conn, c, 7, msg("/mercado"), date(2026, 12, 2), NOW)
+    text = c.sent[0][1]
+    assert "CDI: 13,65% a.a. (BCB/SGS, 01/12/2026)" in text and "Tesouro Selic" in text
+
+
+def test_metas_command_lists_progress_and_points_to_chat(conn):
+    _e3_world(conn)
+    c = FakeClient()
+    handle_update(conn, c, 7, msg("/metas"), date(2026, 12, 2), NOW)
+    text = c.sent[0][1]
+    assert "1. Viagem: R$ 3.000,00 de R$ 10.000,00 (30%)" in text and "Premissas e fontes" in text
+    assert text.endswith("diga na conversa (eu mostro e você confirma).")
+    assert c.last_buttons is None  # remover meta é por proposta na conversa, não por botão
+
+
+def test_metas_command_empty_and_without_market(conn):
+    add_item(conn)
+    assert "ainda não tem metas" in run(conn, msg("/metas")).sent[0][1]
+
+
+def test_parcelas_and_cartoes_commands(conn):
+    _e3_world(conn)
+    c = FakeClient()
+    handle_update(conn, c, 7, msg("/parcelas"), date(2026, 12, 2), NOW)
+    handle_update(conn, c, 7, msg("/cartoes"), date(2026, 11, 20), NOW)
+    assert "parcela 2/6" in c.sent[0][1] and "R$ 100,00 por mês" in c.sent[0][1]
+    cards = c.sent[1][1]
+    assert "cartão 1 (final 1234)" in cards and "cartão 2 (final 8670)" in cards and "NETFLIX" in cards
+    assert "não é meu" in cards  # a dica de como marcar
+
+
+def test_cartoes_without_tails_explains(conn):
+    add_item(conn)
+    add_account(conn, name="Cartão", type="CREDIT", subtype="CREDIT_CARD")
+    assert "Ainda não identifiquei" in run(conn, msg("/cartoes")).sent[0][1]
