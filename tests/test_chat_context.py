@@ -113,3 +113,13 @@ def test_prompt_sections_and_history():
     assert "=== DADOS ===\nSNAP" in p and "Matheus: oi" in p and "Assistente: olá" in p
     assert p.rstrip().endswith("quanto gastei?")
     assert "=== CONSULTA" in cx.build_prompt("S", [], "q", query_result="R")
+
+
+def test_snapshot_lists_watch_rules_and_schema_knows_the_type(conn):
+    from fin.organizer import watch
+    _db(conn)
+    watch.add_rule(conn, "category", "Restaurantes", 50000, "month")
+    s = cx.build_snapshot(conn, TODAY)
+    assert "VIGIAS DO USUÁRIO" in s and "- Restaurantes: R$ 0,00 de R$ 500,00 no mês" in s
+    assert "add_watch_rule" in cx.RESPONSE_SCHEMA["properties"]["proposal"]["description"]
+    assert "me avise se delivery passar de R$ 300" in cx.SYSTEM_PROMPT
