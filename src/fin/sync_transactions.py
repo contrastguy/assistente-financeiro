@@ -34,6 +34,13 @@ def _window(conn: sqlite3.Connection, account_id: int, today: date) -> tuple[dat
     return start, today + timedelta(days=1)
 
 
+def _card_tail(raw) -> str | None:
+    """Final do cartão (só dígitos, 2 a 8); qualquer outra coisa não vale."""
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and 2 <= len(raw) <= 8:
+        return raw
+    return None
+
+
 def _tx_id(raw) -> str | None:
     """Id da Pluggy como texto; None se ausente ou de tipo inesperado (bool não vale)."""
     if isinstance(raw, bool):
@@ -94,6 +101,13 @@ def sync_transactions(
                        imported_at=excluded.imported_at""",
                 row,
             )
+            tail = _card_tail(meta.get("cardNumber"))
+            if tail is not None:
+                conn.execute(
+                    "INSERT INTO transaction_cards(transaction_id, card_tail)"
+                    " SELECT id, ? FROM transactions WHERE source='pluggy' AND external_id=?"
+                    " ON CONFLICT(transaction_id) DO UPDATE SET card_tail=excluded.card_tail",
+                    (tail, tx_id))
         except (KeyError, ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as exc:
             # só id e classe: a mensagem do sqlite/valor pode trazer dados da transação
             log.warning("Transação ignorada (id=%s): %s", tx_id, type(exc).__name__)
