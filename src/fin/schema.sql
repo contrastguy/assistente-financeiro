@@ -161,3 +161,46 @@ CREATE TABLE IF NOT EXISTS alert_suppressions (
     created_at TEXT NOT NULL,
     PRIMARY KEY (rule, target)
 ) STRICT;
+
+-- E2: orçamento ajustado à mão, propostas confirmáveis, conversa do dia e uso da IA
+CREATE TABLE IF NOT EXISTS budget_overrides (
+    category TEXT PRIMARY KEY,
+    amount_cents INT NOT NULL CHECK (amount_cents >= 0),
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS proposals (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule')),
+    payload_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    decided_at TEXT,
+    telegram_message_id INT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY,
+    day TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_chat_messages_day ON chat_messages(day);
+
+-- Sem conteúdo: só o necessário para o limite por hora e para medir o consumo.
+CREATE TABLE IF NOT EXISTS ai_calls (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ok INT NOT NULL,
+    duration_ms INT NOT NULL,
+    prompt_chars INT NOT NULL,
+    reply_chars INT NOT NULL,
+    input_tokens INT,
+    output_tokens INT,
+    cost_usd REAL,
+    error TEXT
+) STRICT;

@@ -84,3 +84,26 @@ def test_migrate_creates_e1_tables(tmp_path):
     conn.execute(ins)
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute(ins)
+
+
+def test_migrate_creates_e2_tables(conn):
+    names = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+    assert {"budget_overrides", "proposals", "chat_messages", "ai_calls"} <= names
+    migrate(conn)  # idempotente
+
+
+def test_e2_constraints(conn):
+    import sqlite3
+
+    import pytest
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("insert into budget_overrides values ('x', -1, 'now')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("insert into proposals(kind, payload_json, summary, status, created_at,"
+                     " expires_at) values ('nope','{}','s','pending','a','b')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("insert into proposals(kind, payload_json, summary, status, created_at,"
+                     " expires_at) values ('set_budget','{}','s','weird','a','b')")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("insert into chat_messages(day, role, text, created_at)"
+                     " values ('2026-12-02','system','x','a')")
