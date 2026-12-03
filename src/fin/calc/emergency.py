@@ -56,9 +56,10 @@ def render(e: Emergency | None) -> str:
     if e is None:
         return ("Ainda não tenho 3 meses de histórico de gastos para calcular seu custo de vida;"
                 " a reserva fica para quando houver.")
+    months = f"{e.covered_months:.1f}".replace(".", ",")
     lines = [f"Reserva de emergência: seu dinheiro de liquidez imediata ({format_brl(e.liquid_cents)})"
-             f" cobre {e.covered_months:.1f} meses do seu custo de vida".replace(".", ",")
-             + f" ({format_brl(e.cost_cents)} por mês, mediana de {e.months_used} meses)."]
+             f" cobre {months} meses do seu custo de vida"
+             f" ({format_brl(e.cost_cents)} por mês, mediana de {e.months_used} meses)."]
     lines += [f"- {name}: {format_brl(v)}" for name, v in e.accounts]
     if e.gap_cents > 0:
         lines.append(f"Para chegar a {e.target_months} meses (referência, não recomendação) faltam"

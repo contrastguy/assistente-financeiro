@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from fin.calc import fixed_income as fi
 from fin.calc import tax
 from fin.calc.scenarios import Scenario, monthly
+from fin.fmt import pct
 
 SIMS = 2000
 MAX_MONTHS = 360
@@ -34,7 +35,7 @@ class ProductSpec:
     taxable: bool = False
 
     def label(self) -> str:
-        return {"observed": f"rendimento observado ({self.annual:.2f}% a.a.)".replace(".", ","),
+        return {"observed": f"rendimento observado ({pct(self.annual)} a.a.)",
                 "cdi": f"CDB {self.pct:g}% do CDI", "selic": "Tesouro Selic",
                 "poupanca": "poupança"}[self.kind]
 

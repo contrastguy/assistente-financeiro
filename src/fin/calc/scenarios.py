@@ -41,6 +41,7 @@ class Scenario:
     ipca_m: dict[int, float]            # ano -> IPCA mensal (fração) nos meses projetados do ano
     sd_selic: dict[int, float]
     sd_ipca: dict[int, float]
+    ipca_year: dict[int, float]         # IPCA anual do Focus (só para mostrar nas premissas)
     spread: float                       # Selic - CDI de hoje, p.p.
     tr_month_pct: float
     selic_now: float
@@ -73,7 +74,7 @@ def build(snap: Snapshot, months: int) -> Scenario:
         known = [k for k in table if k <= y]
         return table[max(known)] if known else (table[min(table)] if table else default)
 
-    selic_avg, sel_sd, ipca_mth, ip_sd = {}, {}, {}, {}
+    selic_avg, sel_sd, ipca_mth, ip_sd, ipca_show = {}, {}, {}, {}, {}
     prev_end = snap.selic.value
     for y in range(today.year, max(years) + 1):
         this_end = carry(end, y, snap.selic.value)
@@ -83,6 +84,7 @@ def build(snap: Snapshot, months: int) -> Scenario:
         ip_sd[y] = max(carry(sd_ip, y, 0.0), MIN_SD_IPCA)
         if ipca:
             annual = carry(ipca, y, 0.0)
+            ipca_show[y] = annual
             if y == today.year and snap.ipca_ytd is not None and snap.ipca_ytd_months < 12:
                 left = 12 - snap.ipca_ytd_months
                 ratio = (1 + annual / 100) / (1 + snap.ipca_ytd / 100)
@@ -91,12 +93,13 @@ def build(snap: Snapshot, months: int) -> Scenario:
                 ipca_mth[y] = monthly(annual)
         elif snap.ipca_12m is not None:
             ipca_mth[y] = monthly(snap.ipca_12m)
+            ipca_show[y] = snap.ipca_12m
         else:
             raise MissingMarketData("faltam dados de mercado no cache: IPCA esperado")
     return Scenario(
         today=today, months=months,
         year_of=tuple(add_months(today, k)[0] for k in range(months)),
-        selic_aa=selic_avg, ipca_m=ipca_mth, sd_selic=sel_sd, sd_ipca=ip_sd,
+        selic_aa=selic_avg, ipca_m=ipca_mth, sd_selic=sel_sd, sd_ipca=ip_sd, ipca_year=ipca_show,
         spread=max(snap.selic.value - snap.cdi_aa.value, 0.0), tr_month_pct=snap.tr_month.value,
         selic_now=snap.selic.value, cdi_now=snap.cdi_aa.value, focus_date=snap.focus_date,
         has_focus=bool(snap.focus_selic and snap.focus_ipca))
@@ -106,13 +109,13 @@ def assumptions(scn: Scenario) -> list[str]:
     """Premissas do cenário em texto (anexadas pelo código a qualquer resposta que as use)."""
     years = sorted(scn.selic_aa)
     sel = ", ".join(f"{y}: {pct(scn.selic_aa[y])}" for y in years[:4])
-    ipca = ", ".join(f"{y}: {pct(((1 + scn.ipca_m[y]) ** 12 - 1) * 100)}" for y in years[:4])
+    ipca = ", ".join(f"{y}: {pct(scn.ipca_year[y])}" for y in years[:4])
     src = (f"mediana do Focus de {br_date(scn.focus_date)}" if scn.has_focus
            else "Selic e IPCA constantes nos valores de hoje (sem Focus no cache)")
     return [
         f"Cenário base: {src}.",
-        f"Selic média por ano (%) a.a.: {sel}.",
-        f"IPCA por ano (equivalente anual): {ipca}.",
+        f"Selic média por ano (% a.a.): {sel}.",
+        f"IPCA por ano ({'Focus' if scn.has_focus else 'últimos 12 meses'}; no ano corrente os meses já publicados entram): {ipca}.",
         f"CDI = Selic menos {pct(scn.spread)} p.p. (diferença de hoje); TR constante em"
         f" {pct(scn.tr_month_pct, 4)} ao mês.",
     ]

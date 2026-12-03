@@ -47,3 +47,9 @@ def test_text_has_premises_and_never_recommends(db):
 def test_without_history_says_so(conn):
     assert em.compute(conn, TODAY) is None
     assert "3 meses de histórico" in em.render(None)
+
+
+def test_money_keeps_its_thousands_separator(db):
+    conn, _ = db
+    text = em.render(em.compute(conn, TODAY))
+    assert "R$ 20.000,00" in text and "20,000" not in text

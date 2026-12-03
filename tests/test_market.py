@@ -153,3 +153,13 @@ def test_daily_job_commits_and_does_nothing_when_fresh(conn):
     assert n > 0
     refresh.daily_job(conn, NOW + timedelta(hours=1), TODAY, http)
     assert len(http.calls) == n
+
+
+def test_report_lists_only_titles_the_comparator_uses():
+    from fin.market import report
+    from fin.market.tesouro import TesouroRow
+    from factories_market import snap
+    extra = (TesouroRow("Tesouro IPCA+ com Juros Semestrais", "2035-05-15", "2026-12-01", 7.4, 7.5, 1, 1),
+             TesouroRow("Tesouro IGPM+ com Juros Semestrais", "2031-01-01", "2026-12-01", 7.5, 7.6, 1, 1))
+    text = report.market_text(snap(tesouro=snap().tesouro + extra), NOW)
+    assert "Tesouro IPCA+ (" in text and "Juros Semestrais" not in text and "IGPM" not in text

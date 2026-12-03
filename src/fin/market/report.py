@@ -11,6 +11,7 @@ from fin.fmt import br_date, pct
 from fin.market.store import Snapshot
 
 STALE_AFTER = timedelta(days=3)
+USED_KINDS = ("Tesouro Selic", "Tesouro IPCA+", "Tesouro Prefixado")
 _MONTHS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
 
 
@@ -56,7 +57,7 @@ def market_lines(snap: Snapshot) -> list[str]:
             by_kind.setdefault(r.kind, []).append(
                 f"{r.maturity[:4]}: {pct(r.buy_rate)}" if r.buy_rate is not None else r.maturity[:4])
         for kind, items in sorted(by_kind.items()):
-            if kind.startswith(("Tesouro Educa", "Tesouro Renda")):
+            if kind not in USED_KINDS:  # só os títulos que o comparador usa
                 continue
             out.append(f"{kind} (taxa de compra a.a. por vencimento; Tesouro Transparente,"
                        f" base {br_date(snap.tesouro_date)}): " + "; ".join(items[:8]))

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from fin.calc import tax
+from fin.fmt import pct
 from fin.calc.scenarios import Scenario, monthly
 from fin.market.tesouro import TesouroRow
 
@@ -92,7 +93,7 @@ def tesouro_selic(scn: Scenario, amount_cents: int, months: int,
     f = _factor(scn, months, lambda y: (1 + monthly(scn.selic_with(y))) * (1 + monthly(spread)) - 1)
     days = days_for(months)
     fee = tax.custody_fee_cents(amount_cents, days, selic=True)
-    notes = [f"Selic + {spread:.2f}% a.a. (taxa de compra do título)".replace(".", ",")]
+    notes = [f"Selic + {pct(spread)} a.a. (taxa de compra do título)"]
     if fee == 0:
         notes.append("custódia B3 zerada (até R$ 10 mil)")
     return _outcome("Tesouro Selic", amount_cents, months, f, ir=True, iof=True, custody=fee,
@@ -118,7 +119,7 @@ def tesouro_ipca(scn: Scenario, amount_cents: int, today: date, title: TesouroRo
     fee = tax.custody_fee_cents(amount_cents, days, selic=False)
     return _outcome(f"Tesouro IPCA+ {title.maturity[:4]}", amount_cents, months, f, ir=True,
                     iof=True, custody=fee, maturity=title.maturity,
-                    notes=(f"IPCA + {real:.2f}% a.a. até o vencimento".replace(".", ","),))
+                    notes=(f"IPCA + {pct(real)} a.a. até o vencimento",))
 
 
 def tesouro_pre(scn: Scenario, amount_cents: int, today: date, title: TesouroRow) -> Outcome:
@@ -129,4 +130,4 @@ def tesouro_pre(scn: Scenario, amount_cents: int, today: date, title: TesouroRow
     fee = tax.custody_fee_cents(amount_cents, days, selic=False)
     return _outcome(f"Tesouro Prefixado {title.maturity[:4]}", amount_cents, months, f, ir=True,
                     iof=True, custody=fee, maturity=title.maturity,
-                    notes=(f"{rate:.2f}% a.a. fixos até o vencimento".replace(".", ","),))
+                    notes=(f"{pct(rate)} a.a. fixos até o vencimento",))

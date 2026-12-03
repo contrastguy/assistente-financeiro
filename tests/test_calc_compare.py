@@ -118,3 +118,11 @@ def test_retro_without_enough_history_is_none(conn):
     assert cmp.retro(conn, A, TODAY, 12) is None
     _fill(conn, days=100)
     assert cmp.retro(conn, A, TODAY, 12) is None
+
+
+def test_numbers_use_brazilian_formatting_everywhere():
+    text = cmp.render(snap(), cmp.compare(snap(), A, 24))
+    assert "a,a," not in text and "a.a." in text
+    assert "Selic + 0,06% a.a. (taxa de compra do título)" in text
+    assert "IPCA + 7,50% a.a. até o vencimento" in text and "13,20% a.a. fixos até o vencimento" in text
+    assert "IPCA por ano (Focus;" in text and "2027: 4,50%" in text
