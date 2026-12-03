@@ -250,7 +250,8 @@ def test_hostile_description_is_plain_and_short(conn):
 def test_all_rules_order():
     assert [f.__name__ for f in rules.ALL_RULES] == [
         "rule_connection", "rule_bill_due", "rule_duplicate", "rule_outlier",
-        "rule_new_subscription", "rule_fees", "rule_refund_without_purchase", "rule_budget"]
+        "rule_new_subscription", "rule_fees", "rule_refund_without_purchase", "rule_budget",
+        "rule_watch"]
 
 
 # --- I3: PENDING não é candidato (ao postar ganha outro id e re-alertaria) ---
@@ -400,3 +401,34 @@ def test_budget_key_changes_by_month(conn):
     (nov,) = rules.rule_budget(conn, TODAY, CFG, None)
     (dec,) = rules.rule_budget(conn, date(2026, 12, 10), CFG, None)
     assert nov.key != dec.key
+
+
+# --- E2: vigias criados pelo usuário ---
+
+def test_watch_rule_fires_once_per_period_and_not_before(conn):
+    from fin.organizer import watch
+    add_item(conn)
+    acc = add_account(conn)
+    watch.add_rule(conn, "category", "Food delivery", 30000, "month")
+    add_tx(conn, acc, "2026-11-03", "IFOOD", -29900, category="Food delivery")
+    assert rules.rule_watch(conn, TODAY, CFG, None) == []
+    add_tx(conn, acc, "2026-11-04", "RAPPI", -100, category="Food delivery")
+    (c,) = rules.rule_watch(conn, TODAY, CFG, None)
+    assert c.key == "watch:1:2026-11" and c.rule == "watch" and c.target == "watch:1"
+    assert c.urgency == "immediate" and not c.silenceable
+    assert "Food delivery: R$ 300,00 no mês (seu limite: R$ 300,00)" in c.text
+    assert rules.rule_watch(conn, date(2026, 12, 3), CFG, None) == []  # mês novo recomeça
+
+
+def test_watch_rule_week_key_and_merchant(conn):
+    from fin.organizer import watch
+    add_item(conn)
+    acc = add_account(conn)
+    watch.add_rule(conn, "merchant", "uber", 5000, "week")
+    add_tx(conn, acc, "2026-11-09", "UBER *TRIP", -6000, category="Transport")  # segunda de TODAY
+    (c,) = rules.rule_watch(conn, TODAY, CFG, None)
+    assert c.key == "watch:1:2026-W46" and "gastos com 'uber': R$ 60,00 na semana" in c.text
+
+
+def test_watch_without_rules_is_empty(conn):
+    assert rules.rule_watch(conn, TODAY, CFG, None) == []

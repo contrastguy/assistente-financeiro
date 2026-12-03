@@ -9,6 +9,7 @@ from typing import Literal
 
 from fin.fmt import br_date, format_brl
 from fin.normalize import fold
+from fin.organizer import watch
 from fin.organizer.budget import budget_status
 from fin.queries import _VISIBLE, EXCLUDED_FROM_SPENDING, renewal_warnings
 from fin.vigia.config import VigiaConfig
@@ -312,6 +313,22 @@ def rule_budget(conn, today: date, cfg: VigiaConfig, since: date | None) -> list
     return out
 
 
+def rule_watch(conn, today: date, cfg: VigiaConfig, since: date | None) -> list[Candidate]:
+    """Vigias criados pelo usuário no chat: avisa uma vez por período em que o limite estourou."""
+    out = []
+    for r in watch.list_rules(conn):
+        spent = watch.spent_cents(conn, r, today)
+        if spent < r.limit_cents:
+            continue
+        _, _, period_key = watch.period_bounds(today, r.period)
+        out.append(Candidate(
+            f"watch:{r.id}:{period_key}", "watch", f"watch:{r.id}", "immediate",
+            f"🔔 {watch.label(r)}: {format_brl(spent)} {watch.period_text(r.period)}"
+            f" (seu limite: {format_brl(r.limit_cents)}). /vigias para ajustar.",
+            silenceable=False))  # o botão "não avisar" seria o /vigias (remover)
+    return out
+
+
 ALL_RULES: tuple = (rule_connection, rule_bill_due, rule_duplicate, rule_outlier,
                     rule_new_subscription, rule_fees, rule_refund_without_purchase,
-                    rule_budget)
+                    rule_budget, rule_watch)
