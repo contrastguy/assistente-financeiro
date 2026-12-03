@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     message TEXT NOT NULL
 ) STRICT;
 
+-- Precedência das regras de categoria: vence a regra MAIS ESPECÍFICA (texto mais longo, comparado
+-- com fold); em empate, a MAIS RECENTE (uma correção nova substitui a antiga).
 DROP VIEW IF EXISTS v_transactions;
 CREATE VIEW v_transactions AS
 SELECT
@@ -117,7 +119,7 @@ SELECT
     COALESCE(
         (SELECT r.category FROM category_rules r
           WHERE r.pattern <> '' AND instr(fold(t.description), fold(r.pattern)) > 0
-          ORDER BY r.id LIMIT 1),
+          ORDER BY length(fold(r.pattern)) DESC, r.id DESC LIMIT 1),
         t.pluggy_category,
         'Sem categoria'
     ) AS category

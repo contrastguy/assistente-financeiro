@@ -32,7 +32,7 @@ def test_view_category_priority(tmp_path):
     assert [_category(conn, t) for t in (t1, t2, t3)] == ["Transport", "Food", "Sem categoria"]
     conn.execute("insert into category_rules(pattern, category, created_at) values ('uber','Viagem','x')")
     conn.execute("insert into category_rules(pattern, category, created_at) values ('UBER','Outra','x')")
-    assert _category(conn, t1) == "Viagem"  # menor id vence, case-insensitive, regra bate pluggy
+    assert _category(conn, t1) == "Outra"  # mesmo texto: a regra mais recente vence (case-insensitive)
     assert _category(conn, t2) == "Food"
     conn.execute("insert into category_rules(pattern, category, created_at) values ('outro','Diversos','x')")
     assert _category(conn, t3) == "Diversos"
@@ -107,3 +107,22 @@ def test_e2_constraints(conn):
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("insert into chat_messages(day, role, text, created_at)"
                      " values ('2026-12-02','system','x','a')")
+
+
+def test_rule_precedence_most_specific_wins_then_newest(tmp_path):
+    conn = connect(tmp_path / "fin.db"); migrate(conn)
+    t = _seed(conn, "IFOOD *PEDIDO MERCADO 7", "Food")
+    plain = _seed(conn, "IFOOD *LANCHE", "Food")
+    add = lambda p, c: conn.execute(  # noqa: E731
+        "insert into category_rules(pattern, category, created_at) values (?,?,'x')", (p, c))
+    add("ifood", "Restaurantes")
+    assert _category(conn, t) == "Restaurantes" and _category(conn, plain) == "Restaurantes"
+    # regra nova MAIS ESPECÍFICA vence a antiga e mais genérica (correção que aprende)
+    add("ifood *pedido mercado", "Mercado")
+    assert _category(conn, t) == "Mercado" and _category(conn, plain) == "Restaurantes"
+    # regra nova MAIS GENÉRICA não passa por cima da específica já existente (não fica "sombreada" ao contrário)
+    add("ifood", "Delivery")  # mesmo texto da primeira: a mais recente vence só entre iguais
+    assert _category(conn, t) == "Mercado" and _category(conn, plain) == "Delivery"
+    add("pedido", "Outros")  # mais curta que as demais: não muda nada
+    assert _category(conn, t) == "Mercado" and _category(conn, plain) == "Delivery"
+
