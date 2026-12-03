@@ -179,7 +179,7 @@ def test_valid_merchant_watch_counts_current_spend(db):
     p = ok(db, {**WATCH, "target_kind": "merchant", "target": " ifood ", "period": "week"})
     assert p.payload["target"] == "ifood"
     s = pr.render_summary(db, p, date(2026, 11, 22))  # domingo: semana de 16 a 22/11
-    assert "gastos com 'ifood' passar de R$ 300,00 na semana" in s and "R$ 95,00 (31%)" in s
+    assert "gasto com 'ifood' passar de R$ 300,00 na semana" in s and "R$ 95,00 (31%)" in s
 
 
 @pytest.mark.parametrize("patch", [

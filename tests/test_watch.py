@@ -69,5 +69,5 @@ def test_credit_card_refund_reduces_but_never_negative(conn):
 
 
 def test_label_and_period_text():
-    assert watch.label(watch.WatchRule(1, "merchant", "ifood", 1, "week")) == "gastos com 'ifood'"
+    assert watch.label(watch.WatchRule(1, "merchant", "ifood", 1, "week")) == "gasto com 'ifood'"
     assert watch.period_text("week") == "na semana" and watch.period_text("month") == "no mês"

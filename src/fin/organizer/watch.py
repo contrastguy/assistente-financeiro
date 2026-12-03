@@ -61,7 +61,7 @@ def period_text(period: str) -> str:
 
 
 def label(rule: WatchRule) -> str:
-    return rule.target if rule.kind == "category" else f"gastos com '{rule.target}'"
+    return rule.target if rule.kind == "category" else f"gasto com '{rule.target}'"
 
 
 def spent_cents(conn: sqlite3.Connection, rule: WatchRule, today: date) -> int:

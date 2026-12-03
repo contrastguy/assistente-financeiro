@@ -427,7 +427,7 @@ def test_watch_rule_week_key_and_merchant(conn):
     watch.add_rule(conn, "merchant", "uber", 5000, "week")
     add_tx(conn, acc, "2026-11-09", "UBER *TRIP", -6000, category="Transport")  # segunda de TODAY
     (c,) = rules.rule_watch(conn, TODAY, CFG, None)
-    assert c.key == "watch:1:2026-W46" and "gastos com 'uber': R$ 60,00 na semana" in c.text
+    assert c.key == "watch:1:2026-W46" and "gasto com 'uber': R$ 60,00 na semana" in c.text
 
 
 def test_watch_without_rules_is_empty(conn):

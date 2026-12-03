@@ -328,7 +328,7 @@ def test_vigias_lists_progress_with_remove_buttons(conn):
     c = run(conn, msg("/vigias@finbot"))
     lines = c.sent[0][1].splitlines()
     assert lines[1] == "1. Restaurantes: R$ 75,00 de R$ 300,00 no mês (25%)"
-    assert lines[2] == "2. gastos com 'uber': R$ 0,00 de R$ 100,00 na semana (0%)"
+    assert lines[2] == "2. gasto com 'uber': R$ 0,00 de R$ 100,00 na semana (0%)"
     assert c.last_buttons == [[("🗑 1", "wr:1"), ("🗑 2", "wr:2")]]
 
 
