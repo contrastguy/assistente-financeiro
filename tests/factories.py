@@ -32,13 +32,15 @@ def add_account(conn: sqlite3.Connection, name: str = "Conta", type: str = "BANK
 
 def add_tx(conn: sqlite3.Connection, account_id: int, date: str, desc: str, cents: int,
            category: str | None = None, status: str = "POSTED",
-           total_installments: int | None = None) -> int:
+           total_installments: int | None = None,
+           installment_number: int | None = None) -> int:
     n = _count(conn, "transactions") + 1
     cur = conn.execute(
         "insert into transactions(account_id, source, external_id, date, description,"
-        " amount_cents, pluggy_category, status, total_installments, imported_at)"
-        " values (?, 'pluggy', ?, ?, ?, ?, ?, ?, ?, ?)",
-        (account_id, f"tx{n}", date, desc, cents, category, status, total_installments, _TS))
+        " amount_cents, pluggy_category, status, total_installments, installment_number,"
+        " imported_at) values (?, 'pluggy', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (account_id, f"tx{n}", date, desc, cents, category, status, total_installments,
+         installment_number, _TS))
     return cur.lastrowid
 
 
