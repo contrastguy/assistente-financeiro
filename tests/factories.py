@@ -50,3 +50,11 @@ def add_bill(conn: sqlite3.Connection, account_id: int, due_date: str, total_cen
         "insert into bills(pluggy_bill_id, account_id, due_date, total_cents)"
         " values (?, ?, ?, ?)", (bill_id, account_id, due_date, total_cents))
     return bill_id
+
+
+def add_history(conn: sqlite3.Connection, account_id: int,
+                months: dict[str, dict[str, int]]) -> None:
+    """months: {"2026-06": {"Restaurantes": 50000, ...}} -> uma saída por categoria no dia 10."""
+    for month, cats in months.items():
+        for cat, cents in cats.items():
+            add_tx(conn, account_id, f"{month}-10", f"{cat} compra", -cents, category=cat)
