@@ -16,6 +16,7 @@ from fin.chat import proposals
 from fin.chat import service as chat_service
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
+from fin.organizer import watch
 from fin.organizer.budget import budget_status
 from fin.telegram.client import TelegramError
 from fin.telegram.delivery import split_text
@@ -29,6 +30,7 @@ AJUDA = (
     "/gastos [AAAA-MM] - gastos por categoria no mês\n"
     "/faturas - faturas de cartão a vencer\n"
     "/orcamento [AAAA-MM] - gasto do mês contra o orçamento\n"
+    "/vigias - seus avisos de limite (criados na conversa) e como removê-los\n"
     "/status - saúde das conexões\n"
     "/ajuda - esta lista"
 )
@@ -148,6 +150,33 @@ def _decide_proposal(conn: sqlite3.Connection, data: str, now_utc: datetime) -> 
     return proposals.apply(conn, proposal_id, now_utc).message
 
 
+def _vigias(conn: sqlite3.Connection, today: date) -> tuple[str, list | None]:
+    """Lista os vigias do usuário com o gasto atual; um botão por vigia remove."""
+    rules = watch.list_rules(conn)
+    if not rules:
+        return ("Você ainda não tem vigias. Peça na conversa, por exemplo: "
+                "\"me avise se delivery passar de R$ 300 no mês\".", None)
+    lines = ["Seus vigias (avisam quando o gasto passa do limite; toque para remover):"]
+    buttons: list[list[tuple[str, str]]] = []
+    for i, r in enumerate(rules, 1):
+        spent = watch.spent_cents(conn, r, today)
+        lines.append(f"{i}. {watch.label(r)}: {format_brl(spent)} de {format_brl(r.limit_cents)}"
+                     f" {watch.period_text(r.period)} ({spent * 100 // r.limit_cents}%)")
+        if not buttons or len(buttons[-1]) >= 5:
+            buttons.append([])
+        buttons[-1].append((f"🗑 {i}", f"wr:{r.id}"))
+    return "\n".join(lines), buttons
+
+
+def _remove_watch(conn: sqlite3.Connection, data: str) -> str:
+    """Botão de remover vigia (`wr:<id>`). O toque na lista gerada pelo código é a confirmação."""
+    raw = data[3:]
+    if not raw.isdigit():
+        return "Vigia inválido."
+    return ("Vigia removido." if watch.remove_rule(conn, int(raw))
+            else "Esse vigia já foi removido.")
+
+
 def _no_commit() -> None:
     pass
 
@@ -190,6 +219,10 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if not text or not text.strip():
             return
         text = text.strip()
+        if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/vigias":
+            body, buttons = _vigias(conn, today)
+            client.send_message(chat_id, body, buttons)
+            return
         if text.startswith("/") or ai is None:
             reply = _command(conn, text, today) if text.startswith("/") else LIVRE
             client.send_message(chat_id, reply)
@@ -210,6 +243,20 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
                 # o silêncio já vale; só a confirmação no Telegram falhou (sem texto, sem token)
                 log.warning("answerCallbackQuery falhou (%s status=%s); silêncio mantido",
                             type(err).__name__, err.status)
+        elif data.startswith("wr:"):
+            reply = _remove_watch(conn, data)
+            commit()
+            try:
+                client.answer_callback(query["id"], reply)
+            except TelegramError as err:
+                log.warning("answerCallbackQuery falhou (%s status=%s); remoção mantida",
+                            type(err).__name__, err.status)
+            message_id = query["message"].get("message_id")
+            if message_id is not None:  # a lista ficou velha: sem botões, rode /vigias de novo
+                try:
+                    client.edit_message_reply_markup(chat_id, message_id)
+                except TelegramError:
+                    pass
         elif data.startswith("pr:"):
             reply = _decide_proposal(conn, data, now_utc)
             commit()

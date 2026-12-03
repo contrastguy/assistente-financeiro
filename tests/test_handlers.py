@@ -12,6 +12,7 @@ class FakeClient:
         self.sent = []
         self.answers = []
         self.cleared = []
+        self.last_buttons = None
         self.fail_answer = False
 
     def edit_message_reply_markup(self, chat_id, message_id):
@@ -19,6 +20,7 @@ class FakeClient:
 
     def send_message(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text))
+        self.last_buttons = buttons
         return 1
 
     def answer_callback(self, callback_id, text):
@@ -308,3 +310,41 @@ def test_commands_never_call_ai(conn):
     ai = _Ai(None)
     _run_ai(conn, msg("/saldo"), ai)
     assert ai.calls == 0
+
+
+# --- vigias criados pelo chat: /vigias e botão de remover ---
+
+def test_vigias_empty_hint_and_help_entry(conn):
+    assert "Você ainda não tem vigias" in run(conn, msg("/vigias")).sent[0][1]
+    assert "/vigias" in run(conn, msg("/ajuda")).sent[0][1]
+
+
+def test_vigias_lists_progress_with_remove_buttons(conn):
+    from fin.organizer import watch
+    acc = _history(conn)
+    watch.add_rule(conn, "category", "Restaurantes", 30000, "month")
+    watch.add_rule(conn, "merchant", "uber", 10000, "week")
+    add_tx(conn, acc, "2026-11-03", "x", -7500, category="Restaurantes")
+    c = run(conn, msg("/vigias@finbot"))
+    lines = c.sent[0][1].splitlines()
+    assert lines[1] == "1. Restaurantes: R$ 75,00 de R$ 300,00 no mês (25%)"
+    assert lines[2] == "2. gastos com 'uber': R$ 0,00 de R$ 100,00 na semana (0%)"
+    assert c.last_buttons == [[("🗑 1", "wr:1"), ("🗑 2", "wr:2")]]
+
+
+def test_remove_watch_button_removes_once_and_clears_buttons(conn):
+    from fin.organizer import watch
+    watch.add_rule(conn, "category", "Restaurantes", 30000, "month")
+    c = run(conn, cb("wr:1"))
+    assert c.answers[0][1] == "Vigia removido." and watch.list_rules(conn) == []
+    assert c.cleared == [(7, 9)]
+    assert run(conn, cb("wr:1")).answers[0][1] == "Esse vigia já foi removido."
+
+
+def test_remove_watch_garbage_and_other_chat(conn):
+    from fin.organizer import watch
+    watch.add_rule(conn, "category", "Restaurantes", 30000, "month")
+    assert run(conn, cb("wr:abc")).answers[0][1] == "Vigia inválido."
+    assert run(conn, cb("wr:")).answers[0][1] == "Vigia inválido."
+    c = run(conn, cb("wr:1", chat=999))
+    assert c.answers == [] and len(watch.list_rules(conn)) == 1
