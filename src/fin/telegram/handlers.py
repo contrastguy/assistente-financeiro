@@ -4,6 +4,7 @@ Sem commit aqui: quem commita é o laço do bot.
 """
 from __future__ import annotations
 
+import calendar
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from fin import queries
 from fin.cli import _MONTH_RE
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
+from fin.organizer.budget import budget_status
 from fin.telegram.client import TelegramError
 from fin.vigia.rules import item_accounts_label
 
@@ -23,6 +25,7 @@ AJUDA = (
     "/saldo - saldo de cada conta\n"
     "/gastos [AAAA-MM] - gastos por categoria no mês\n"
     "/faturas - faturas de cartão a vencer\n"
+    "/orcamento [AAAA-MM] - gasto do mês contra o orçamento\n"
     "/status - saúde das conexões\n"
     "/ajuda - esta lista"
 )
@@ -63,6 +66,28 @@ def _faturas(conn: sqlite3.Connection, today: date) -> str:
         f" (mínimo {format_brl(r['minimum_cents'])})" for r in rows)
 
 
+def _orcamento(conn: sqlite3.Connection, arg: str | None, today: date) -> str:
+    month = arg or today.strftime("%Y-%m")
+    if not _MONTH_RE.fullmatch(month):
+        return "Mês inválido. Use /orcamento AAAA-MM."
+    ref = date(int(month[:4]), int(month[5:]), 1)
+    st = budget_status(conn, month, ref)
+    if not st.lines:
+        return "Ainda não tenho histórico suficiente para sugerir orçamento."
+    head = f"Orçamento de {month[5:]}/{month[:4]}"
+    if month == today.strftime("%Y-%m"):
+        days = calendar.monthrange(today.year, today.month)[1]
+        head += f" (dia {today.day} de {days})"
+    lines = [head + ":"]
+    for r in st.lines:
+        flag = "⚠️ " if r["pct"] >= 100 else ""
+        tag = " (ajustado)" if r["source"] == "manual" else ""
+        lines.append(f"{flag}{r['category']}: {format_brl(r['spent_cents'])} de"
+                     f" {format_brl(r['budget_cents'])} ({r['pct']}%){tag}")
+    lines.append(f"Sem orçamento: {format_brl(st.unbudgeted_cents)}")
+    return "\n".join(lines)
+
+
 def _status(conn: sqlite3.Connection) -> str:
     active = {i for (i,) in conn.execute("SELECT id FROM items WHERE active = 1")}
     lines = []
@@ -88,6 +113,8 @@ def _command(conn: sqlite3.Connection, text: str, today: date) -> str:
         return _faturas(conn, today)
     if cmd == "/status":
         return _status(conn)
+    if cmd == "/orcamento":
+        return _orcamento(conn, parts[1] if len(parts) > 1 else None, today)
     return LIVRE
 
 

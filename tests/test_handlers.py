@@ -144,3 +144,41 @@ def test_command_with_bot_suffix(conn):
 def test_free_text_reply(conn):
     text = run(conn, msg("oi tudo bem?")).sent[0][1]
     assert text == "Ainda não converso livremente (vem na próxima etapa). Comandos: /ajuda"
+
+
+# --- E2 Task 3: /orcamento ---
+
+def _history(conn):
+    from tests.factories import add_history
+    add_item(conn)
+    acc = add_account(conn)
+    months = {m: {"Restaurantes": 10000, "Mercado": 50000}
+              for m in ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09",
+                        "2026-10"]}
+    add_history(conn, acc, months)
+    return acc
+
+
+def test_orcamento_lists_pct_and_flag(conn):
+    acc = _history(conn)
+    add_tx(conn, acc, "2026-11-03", "x", -12000, category="Restaurantes")
+    add_tx(conn, acc, "2026-11-03", "y", -5000, category="Mercado")
+    text = run(conn, msg("/orcamento")).sent[0][1]
+    lines = text.splitlines()
+    assert lines[0] == "Orçamento de 11/2026 (dia 10 de 30):"
+    assert lines[1] == "⚠️ Restaurantes: R$ 120,00 de R$ 100,00 (120%)"
+    assert lines[2] == "Mercado: R$ 50,00 de R$ 500,00 (10%)"
+    assert lines[-1] == "Sem orçamento: R$ 0,00"
+
+
+def test_orcamento_marks_manual_adjustment(conn):
+    from fin.organizer.budget import set_override
+    _history(conn)
+    set_override(conn, "Restaurantes", 80000)
+    assert "Restaurantes: R$ 0,00 de R$ 800,00 (0%) (ajustado)" in run(conn, msg("/orcamento")).sent[0][1]
+
+
+def test_orcamento_invalid_month_and_no_history_and_help(conn):
+    assert run(conn, msg("/orcamento 2026-13")).sent[0][1] == "Mês inválido. Use /orcamento AAAA-MM."
+    assert "histórico suficiente" in run(conn, msg("/orcamento")).sent[0][1]
+    assert "/orcamento" in run(conn, msg("/ajuda")).sent[0][1]
