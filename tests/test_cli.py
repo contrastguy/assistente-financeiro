@@ -326,3 +326,67 @@ def test_bot_requires_telegram_env(cli_runner, db_path, monkeypatch):
     assert r.exit_code == 1
     assert "TELEGRAM_BOT_TOKEN" in r.output
     assert "Traceback" not in r.output
+
+
+# --- E2 Task 11: fin ask ---
+
+class _AskAi:
+    def __init__(self, result):
+        self.result = result
+        self.prompts = []
+
+    def ask(self, system, prompt, schema):
+        self.prompts.append(prompt)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _ask_db(db_path):
+    from tests.factories import add_account, add_history, add_item
+    conn = connect(db_path)
+    migrate(conn)
+    add_item(conn)
+    acc = add_account(conn)
+    add_history(conn, acc, {m: {"Restaurantes": 64000} for m in
+                            ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09",
+                             "2026-10"]})
+    conn.commit()
+    conn.close()
+
+
+def test_ask_prints_reply_and_usage(db_path, cli_runner, monkeypatch):
+    from fin.chat.claude_cli import AiResult
+    _ask_db(db_path)
+    ai = _AskAi(AiResult({"reply": "Gastou R$ 640,00.", "proposal": None, "query": None},
+                         "Gastou R$ 640,00.", 1200, 160, 0.0066))
+    monkeypatch.setattr(cli, "_ai_factory", lambda: ai)
+    r = cli_runner.invoke(app, ["ask", "quanto gastei?"])
+    assert r.exit_code == 0, r.output
+    assert "Gastou R$ 640,00." in r.stdout and "tokens 1200/160" in r.output
+    assert "quanto gastei?" in ai.prompts[0]
+
+
+def test_ask_proposal_goes_to_outbox_with_buttons_not_to_db(db_path, cli_runner, monkeypatch):
+    from fin.chat.claude_cli import AiResult
+    _ask_db(db_path)
+    prop = {"kind": "set_budget", "category": "Restaurantes", "amount_cents": 80000}
+    ai = _AskAi(AiResult({"reply": "Posso.", "proposal": prop, "query": None}, "Posso."))
+    monkeypatch.setattr(cli, "_ai_factory", lambda: ai)
+    r = cli_runner.invoke(app, ["ask", "--json", "aumenta restaurantes para 800"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.stdout)
+    assert data["proposal_queued_for_telegram"] is True and data["proposal_id"] == 1
+    conn = connect(db_path)
+    text, buttons = conn.execute("select text, buttons_json from outbox").fetchone()
+    assert "800,00" in text and json.loads(buttons)[0][0] == ["Salvar ✅", "pr:ok:1"]
+    assert conn.execute("select count(*) from budget_overrides").fetchone()[0] == 0  # só o botão grava
+
+
+def test_ask_ai_failure_is_friendly_and_exit_zero(db_path, cli_runner, monkeypatch):
+    from fin.chat.claude_cli import AiTimeout
+    _ask_db(db_path)
+    monkeypatch.setattr(cli, "_ai_factory", lambda: _AskAi(AiTimeout("x")))
+    r = cli_runner.invoke(app, ["ask", "oi"])
+    assert r.exit_code == 0 and "Não consegui responder agora" in r.stdout
+    assert "FALHOU AiTimeout" in r.output

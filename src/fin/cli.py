@@ -168,6 +168,59 @@ def bot() -> None:
             typer.echo("Bot encerrado.", err=True)
 
 
+def _ai_factory():
+    """Fábrica do ClaudeCli; os testes a substituem."""
+    from fin.chat.claude_cli import ClaudeCli
+    return ClaudeCli()
+
+
+@app.command()
+def ask(
+    pergunta: Annotated[str, typer.Argument(help="Pergunta em texto livre.")],
+    json_out: JsonOpt = False,
+) -> None:
+    """Faz uma pergunta à IA (como no Telegram) e mostra resposta e consumo.
+
+    Nada vai ao Telegram na hora. Se a IA propõe uma alteração, a proposta vai para a fila de
+    envio com os botões Salvar/Cancelar: só o toque no Telegram grava (um único caminho).
+    """
+    import json as _json
+
+    from fin.chat.service import answer
+    with _errors(), _open(load_db_path()) as conn:
+        before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM ai_calls").fetchone()[0]
+        now = _now_utc()
+        reply = answer(conn, _ai_factory(), pergunta, _today(), now, conn.commit)
+        queued = False
+        if reply.proposal_id is not None:
+            summary = conn.execute("SELECT summary FROM proposals WHERE id = ?",
+                                   (reply.proposal_id,)).fetchone()[0]
+            when = now.isoformat(timespec="seconds")
+            buttons = [[["Salvar ✅", f"pr:ok:{reply.proposal_id}"],
+                        ["Cancelar", f"pr:no:{reply.proposal_id}"]]]
+            conn.execute(
+                "INSERT INTO outbox(text, buttons_json, not_before, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (f"Proposta feita no PC:\n{summary}\nSalvar?", _json.dumps(buttons), when, when))
+            conn.commit()
+            queued = True
+        calls = [dict(r) for r in conn.execute(
+            "SELECT kind, ok, duration_ms, input_tokens, output_tokens, cost_usd, error"
+            " FROM ai_calls WHERE id > ? ORDER BY id", (before,))]
+    if json_out:
+        _print_json({"reply": reply.text, "proposal_id": reply.proposal_id,
+                     "proposal_queued_for_telegram": queued, "calls": calls})
+        return
+    typer.echo(reply.text)
+    if queued:
+        typer.echo(f"\n[proposta #{reply.proposal_id} na fila do Telegram; só o botão grava]")
+    for c in calls:
+        cost = f"US$ {c['cost_usd']:.4f}" if c["cost_usd"] is not None else "?"
+        typer.echo(f"[{c['kind']}: {'ok' if c['ok'] else 'FALHOU ' + str(c['error'])}, "
+                   f"{c['duration_ms'] / 1000:.1f}s, tokens {c['input_tokens']}/"
+                   f"{c['output_tokens']}, {cost}]", err=True)
+
+
 @app.command("telegram-chat-id")
 def telegram_chat_id() -> None:
     """Mostra o chat id de quem mandou mensagem ao bot (só exige TELEGRAM_BOT_TOKEN)."""
