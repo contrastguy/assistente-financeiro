@@ -40,6 +40,42 @@ _VISIBLE = (
 )
 
 
+# Conta marcada como "não meu" (peso 0): fora de faturas, gastos e avisos.
+_NOT_EXCLUDED = ("NOT EXISTS (SELECT 1 FROM account_weights w"
+                 " WHERE w.account_id = a.id AND w.weight_pct = 0)")
+
+_SUBTYPE_PT = {"CHECKING_ACCOUNT": "conta corrente", "SAVINGS_ACCOUNT": "poupança",
+               "CREDIT_CARD": "cartão"}
+
+
+def account_labels(conn: sqlite3.Connection) -> dict[int, str]:
+    """Nome de cada conta visível; se o nome repete (ex.: corrente e poupança do mesmo banco),
+    acrescenta o tipo, e o id só se ainda houver empate. Nunca usa número/final de conta."""
+    rows = conn.execute(f"SELECT a.id, a.name, a.subtype FROM accounts a WHERE {_VISIBLE}"
+                        " ORDER BY a.id").fetchall()
+    count: dict[str, int] = {}
+    for r in rows:
+        count[fold(r["name"])] = count.get(fold(r["name"]), 0) + 1
+    labels = {r["id"]: (r["name"] if count[fold(r["name"])] == 1 else
+                        f"{r['name']} ({_SUBTYPE_PT.get(r['subtype'], r['subtype'].lower())})")
+              for r in rows}
+    seen: dict[str, int] = {}
+    for label in labels.values():
+        seen[fold(label)] = seen.get(fold(label), 0) + 1
+    return {i: (label if seen[fold(label)] == 1 else f"{label} #{i}") for i, label in labels.items()}
+
+
+def account_weights(conn: sqlite3.Connection) -> dict[int, int]:
+    return {r[0]: r[1] for r in conn.execute("SELECT account_id, weight_pct FROM account_weights")}
+
+
+def weight_tag(weight: int | None) -> str:
+    """Marca para texto: vazio quando a conta é 100% do usuário."""
+    if weight is None or weight >= 100:
+        return ""
+    return " [não é meu: fora dos gastos]" if weight == 0 else f" [compartilhado: {weight}% é meu]"
+
+
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
@@ -66,7 +102,7 @@ def spending(conn: sqlite3.Connection, month: str) -> list[dict]:
     rows = _rows(conn, f"""
         SELECT v.category,
                SUM(CASE WHEN a.type = 'CREDIT' OR v.amount_cents < 0
-                        THEN -v.amount_cents ELSE 0 END) AS total_cents
+                        THEN -v.my_cents ELSE 0 END) AS total_cents
           FROM v_transactions v JOIN accounts a ON a.id = v.account_id
          WHERE substr(v.date, 1, 7) = ? AND fold(v.category) NOT IN ({marks})
          GROUP BY v.category""", (month, *folded))
@@ -80,7 +116,7 @@ def upcoming_bills(conn: sqlite3.Connection, today: date) -> list[dict]:
         SELECT b.pluggy_bill_id, a.name AS account_name, b.due_date,
                b.total_cents, b.minimum_cents
           FROM bills b JOIN accounts a ON a.id = b.account_id
-         WHERE b.due_date >= ? AND {_VISIBLE}
+         WHERE b.due_date >= ? AND {_VISIBLE} AND {_NOT_EXCLUDED}
          ORDER BY b.due_date, b.pluggy_bill_id""", (today.isoformat(),))
 
 

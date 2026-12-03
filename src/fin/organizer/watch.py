@@ -76,7 +76,7 @@ def spent_cents(conn: sqlite3.Connection, rule: WatchRule, today: date) -> int:
         cond, arg = "instr(fold(v.description), fold(?)) > 0", rule.target
     total = conn.execute(
         f"SELECT COALESCE(SUM(CASE WHEN a.type = 'CREDIT' OR v.amount_cents < 0"
-        f" THEN -v.amount_cents ELSE 0 END), 0)"
+        f" THEN -v.my_cents ELSE 0 END), 0)"
         f" FROM v_transactions v JOIN accounts a ON a.id = v.account_id"
         f" WHERE substr(v.date, 1, 10) BETWEEN ? AND ? AND fold(v.category) NOT IN ({marks})"
         f" AND {cond}", (start.isoformat(), end.isoformat(), *excluded, arg)).fetchone()[0]

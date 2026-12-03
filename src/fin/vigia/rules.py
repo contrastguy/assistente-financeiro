@@ -11,7 +11,7 @@ from fin.fmt import br_date, format_brl
 from fin.normalize import fold
 from fin.organizer import watch
 from fin.organizer.budget import budget_status
-from fin.queries import _VISIBLE, EXCLUDED_FROM_SPENDING, renewal_warnings
+from fin.queries import _NOT_EXCLUDED, _VISIBLE, EXCLUDED_FROM_SPENDING, renewal_warnings
 from fin.vigia.config import VigiaConfig
 from fin.vigia.merchant import merchant_key, short_desc
 
@@ -96,6 +96,7 @@ def rule_bill_due(conn, today: date, cfg: VigiaConfig, since: date | None) -> li
         SELECT b.pluggy_bill_id, b.account_id, b.due_date, b.total_cents, a.name
           FROM bills b JOIN accounts a ON a.id = b.account_id
          WHERE b.total_cents > 0 AND b.due_date >= ? AND b.due_date <= ? AND {_VISIBLE}
+           AND {_NOT_EXCLUDED}
          ORDER BY b.due_date, b.pluggy_bill_id""",
         (today.isoformat(), (today + timedelta(days=cfg.bill_days)).isoformat())).fetchall()
     out = []
@@ -115,7 +116,8 @@ def _spending_rows(conn, where: str) -> list[sqlite3.Row]:
         SELECT v.id, v.account_id, v.date, v.description, v.amount_cents, v.status,
                v.total_installments, v.category, a.name AS account_name
           FROM v_transactions v JOIN accounts a ON a.id = v.account_id
-         WHERE {_VISIBLE} AND fold(v.category) NOT IN ({marks}) AND {where}
+         WHERE {_VISIBLE} AND {_NOT_EXCLUDED} AND fold(v.category) NOT IN ({marks})
+           AND {where}
          ORDER BY v.date, v.id""", tuple(_EXCLUDED_FOLDED)).fetchall()
 
 
