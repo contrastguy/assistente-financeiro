@@ -390,3 +390,15 @@ def test_ask_ai_failure_is_friendly_and_exit_zero(db_path, cli_runner, monkeypat
     r = cli_runner.invoke(app, ["ask", "oi"])
     assert r.exit_code == 0 and "Não consegui responder agora" in r.stdout
     assert "FALHOU AiTimeout" in r.output
+
+
+def test_mercado_command_refreshes_and_prints_with_dates(db_path, cli_runner, monkeypatch):
+    from test_market import Http
+    monkeypatch.setattr(cli, "_market_http", lambda: Http())
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 12, 2))
+    r = cli_runner.invoke(app, ["mercado"])
+    assert r.exit_code == 0, r.output
+    assert "CDI: 13,65% a.a. (BCB/SGS, 01/12/2026)" in r.output
+    assert "[sgs: ok]" in r.output
+    r2 = cli_runner.invoke(app, ["mercado", "--offline"])  # só o cache, sem rede
+    assert r2.exit_code == 0 and "Selic meta" in r2.output and "[sgs" not in r2.output

@@ -157,15 +157,40 @@ def bot() -> None:
     import logging
 
     from fin.chat.claude_cli import ClaudeCli
+    from fin.market.refresh import daily_job as market_job
     from fin.telegram.bot import run_bot
     with _errors():
         settings = load_telegram_settings()
         logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         try:
-            run_bot(settings, ai=ClaudeCli())
+            run_bot(settings, ai=ClaudeCli(), market=market_job)
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
+
+
+def _market_http():
+    """Cliente HTTP dos dados de mercado; os testes o substituem."""
+    from fin.market.refresh import httpx_get
+    return httpx_get
+
+
+@app.command()
+def mercado(
+    force: Annotated[bool, typer.Option("--force", help="Busca tudo de novo, mesmo em dia.")] = False,
+    offline: Annotated[bool, typer.Option("--offline", help="Só mostra o cache.")] = False,
+) -> None:
+    """Atualiza (1x/dia) e mostra os dados de mercado: CDI, Selic, IPCA, TR, Focus e Tesouro."""
+    from fin.market import refresh as mk
+    from fin.market import report, store
+    with _errors(), _open(load_db_path()) as conn:
+        if not offline:
+            now = _now_utc()
+            result = mk.refresh(conn, now, _today(), _market_http(), force=force)
+            conn.commit()
+            for source, state in result.items():
+                typer.echo(f"[{source}: {state}]", err=True)
+        typer.echo(report.market_text(store.load_snapshot(conn, _today()), _now_utc()))
 
 
 def _ai_factory():

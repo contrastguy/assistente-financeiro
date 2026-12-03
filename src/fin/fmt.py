@@ -19,3 +19,8 @@ def format_brl(cents: int | None) -> str:
 def br_date(iso: str | None) -> str:
     """'2026-11-10' -> '10/11/2026'; None -> '-'."""
     return date.fromisoformat(iso[:10]).strftime("%d/%m/%Y") if iso else "-"
+
+
+def pct(value: float | None, digits: int = 2) -> str:
+    """13.654 -> '13,65%'; None -> '-'."""
+    return "-" if value is None else f"{value:.{digits}f}".replace(".", ",") + "%"

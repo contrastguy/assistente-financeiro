@@ -312,3 +312,15 @@ def test_iteration_expires_old_proposals_and_purges_old_chat(conn):
     bot_iteration(conn, FakeClient([[]]), 7, NOW)
     assert conn.execute("select status from proposals").fetchone()[0] == "expired"
     assert conn.execute("select count(*) from chat_messages").fetchone()[0] == 0
+
+
+def test_iteration_runs_market_job_and_survives_its_failure(conn):
+    calls = []
+    c = FakeClient([[upd(1)], [upd(2)]])
+    bot_iteration(conn, c, 7, NOW, market=lambda *a: calls.append(a))
+    assert len(calls) == 1 and calls[0][2].isoformat() == "2026-11-10"
+
+    def boom(*a):
+        raise OSError("sem rede")
+    bot_iteration(conn, c, 7, NOW, market=boom)  # a rodada segue e o offset avança
+    assert offset(conn) == "3"
