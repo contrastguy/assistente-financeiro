@@ -1,0 +1,103 @@
+"""Critério de pronto da E2: 'Matheus ajusta um orçamento conversando'.
+
+Fluxo inteiro com Telegram e IA falsos: pergunta livre → proposta → botão Salvar → /orcamento
+→ alerta de estouro do Vigia → 'volta ao automático' → proposta → Salvar → /orcamento.
+"""
+from datetime import date, datetime, timezone
+
+from fin.chat.claude_cli import AiResult
+from fin.telegram.handlers import handle_update
+from fin.vigia.config import VigiaConfig
+from fin.vigia.runner import run_vigia
+from tests.factories import add_account, add_history, add_item, add_tx
+
+TODAY = date(2026, 12, 20)
+NOW = datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc)  # 12:00 em São Paulo
+
+
+class Client:
+    def __init__(self):
+        self.sent = []  # (texto, botões)
+        self.answers = []
+
+    def send_chat_action(self, chat, action):
+        pass
+
+    def send_message(self, chat, text, buttons=None):
+        self.sent.append((text, buttons))
+        return len(self.sent)
+
+    def answer_callback(self, cid, text):
+        self.answers.append(text)
+
+    def edit_message_reply_markup(self, chat, mid):
+        pass
+
+
+class ScriptedAi:
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    def ask(self, system, prompt, schema):
+        reply, proposal = self.replies.pop(0)
+        return AiResult({"reply": reply, "proposal": proposal, "query": None}, reply)
+
+
+def msg(text, n=1):
+    return {"update_id": n, "message": {"message_id": n, "chat": {"id": 7}, "text": text}}
+
+
+def press(data):
+    return {"update_id": 99, "callback_query": {"id": "c", "data": data,
+            "message": {"chat": {"id": 7}, "message_id": 1}}}
+
+
+def test_user_adjusts_a_budget_by_chatting(conn):
+    add_item(conn)
+    acc = add_account(conn)
+    add_history(conn, acc, {m: {"Restaurantes": 64000, "Mercado": 90000} for m in
+                            ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10",
+                             "2026-11"]})
+    conn.commit()
+    c = Client()
+
+    def send(update, ai=None):
+        handle_update(conn, c, 7, update, TODAY, NOW, conn.commit, ai=ai)
+
+    run_vigia(conn, NOW, VigiaConfig())  # base inicial (nada do passado vira alerta)
+    conn.commit()
+
+    # 1. conversa → proposta com botões; nada gravado ainda
+    send(msg("aumenta o orçamento de restaurantes para 800"), ScriptedAi(
+        ("Posso ajustar.", {"kind": "set_budget", "category": "restaurantes",
+                            "amount_cents": 80000})))
+    text, buttons = c.sent[-1]
+    assert "de R$ 640,00 (automático) para R$ 800,00 (ajuste manual)" in text
+    assert [b[0] for b in buttons[0]] == ["Salvar ✅", "Cancelar"]
+    assert conn.execute("select count(*) from budget_overrides").fetchone()[0] == 0
+
+    # 2. Salvar → grava; /orcamento mostra o ajuste
+    send(press(buttons[0][0][1]))
+    assert c.answers[-1].startswith("Salvo")
+    send(msg("/orcamento", 2))
+    assert "Restaurantes: R$ 0,00 de R$ 800,00 (0%) (ajustado)" in c.sent[-1][0]
+
+    # 3. gasto passa de 100% do ajuste manual (e de 120% do automático não): Vigia avisa 1 vez
+    add_tx(conn, acc, "2026-12-10", "JANTAR", -81000, category="Restaurantes")
+    add_tx(conn, acc, "2026-12-11", "SUPERMERCADO", -95000, category="Mercado")  # 105% do auto
+    conn.commit()
+    r = run_vigia(conn, NOW, VigiaConfig())
+    conn.commit()
+    assert r.new == 1 and r.digest == 1
+    alert = conn.execute("select text from alerts where rule = 'budget'").fetchone()[0]
+    assert "Restaurantes está em 101%" in alert
+    assert run_vigia(conn, NOW, VigiaConfig()).new == 0  # sem repetir
+
+    # 4. voltar ao automático, também com botão
+    send(msg("volta o restaurantes ao automático", 3), ScriptedAi(
+        ("Posso desfazer.", {"kind": "clear_budget", "category": "Restaurantes"})))
+    text, buttons = c.sent[-1]
+    assert "volta para R$ 640,00 (automático)" in text
+    send(press(buttons[0][0][1]))
+    send(msg("/orcamento", 4))
+    assert "(ajustado)" not in c.sent[-1][0] and "de R$ 640,00" in c.sent[-1][0]
