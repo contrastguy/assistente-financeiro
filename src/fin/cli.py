@@ -156,13 +156,14 @@ def bot() -> None:
     """Roda o bot do Telegram (long polling). Ctrl+C encerra."""
     import logging
 
+    from fin.chat.claude_cli import ClaudeCli
     from fin.telegram.bot import run_bot
     with _errors():
         settings = load_telegram_settings()
         logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         try:
-            run_bot(settings)
+            run_bot(settings, ai=ClaudeCli())
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
 

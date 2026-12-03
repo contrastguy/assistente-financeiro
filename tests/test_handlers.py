@@ -249,3 +249,62 @@ def test_proposal_survives_answer_callback_failure(conn):
     c.fail_answer = True
     handle_update(conn, c, 7, cb(f"pr:ok:{pid}"), TODAY, NOW)
     assert overrides(conn) == {"Restaurantes": 80000}
+
+
+# --- E2 Task 10: texto livre com IA ---
+
+class _Ai:
+    def __init__(self, result):
+        self.result = result
+        self.calls = 0
+
+    def ask(self, system, prompt, schema):
+        self.calls += 1
+        return self.result
+
+
+def _run_ai(conn, update, ai):
+    c = FakeClient()
+    c.actions = []
+    c.buttons = []
+
+    def send_message(chat_id, text, buttons=None):
+        c.sent.append((chat_id, text))
+        c.buttons.append(buttons)
+        return 55
+
+    c.send_message = send_message
+    c.send_chat_action = lambda chat, action: c.actions.append(action)
+    handle_update(conn, c, 7, update, TODAY, NOW, ai=ai)
+    return c
+
+
+def test_free_text_with_ai_sends_typing_and_reply(conn):
+    from fin.chat.claude_cli import AiResult
+    ai = _Ai(AiResult({"reply": "oi!", "proposal": None, "query": None}, "oi!"))
+    c = _run_ai(conn, msg("oi tudo bem?"), ai)
+    assert c.actions == ["typing"] and c.sent == [(7, "oi!")] and c.buttons == [None]
+
+
+def test_free_text_proposal_gets_save_cancel_buttons_and_message_id(conn):
+    from fin.chat.claude_cli import AiResult
+    _history(conn)
+    prop = {"kind": "set_budget", "category": "Restaurantes", "amount_cents": 80000}
+    ai = _Ai(AiResult({"reply": "Posso ajustar.", "proposal": prop, "query": None}, "Posso ajustar."))
+    c = _run_ai(conn, msg("aumenta restaurantes para 800"), ai)
+    pid = conn.execute("select id from proposals").fetchone()[0]
+    assert c.buttons == [[[("Salvar ✅", f"pr:ok:{pid}"), ("Cancelar", f"pr:no:{pid}")]]]
+    assert "para R$ 800,00 (ajuste manual)" in c.sent[0][1]
+    assert conn.execute("select telegram_message_id from proposals").fetchone()[0] == 55
+
+
+def test_free_text_from_other_chat_never_calls_ai(conn):
+    ai = _Ai(None)
+    _run_ai(conn, msg("oi", chat=999), ai)
+    assert ai.calls == 0
+
+
+def test_commands_never_call_ai(conn):
+    ai = _Ai(None)
+    _run_ai(conn, msg("/saldo"), ai)
+    assert ai.calls == 0

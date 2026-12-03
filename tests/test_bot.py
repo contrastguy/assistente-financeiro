@@ -56,7 +56,7 @@ def test_iteration_handles_updates_and_advances_offset(conn):
 def test_iteration_skips_poison_update(conn, monkeypatch, caplog):
     seen = []
 
-    def fake_handle(conn, client, chat_id, update, today, now_utc, commit=None):
+    def fake_handle(conn, client, chat_id, update, today, now_utc, commit=None, ai=None):
         if update["update_id"] == 10:
             raise RuntimeError("boom")
         seen.append(update["update_id"])
@@ -265,3 +265,50 @@ def test_suppression_kept_when_answer_callback_fails(conn, caplog):
         ("outlier", "category:X")]
     assert "descartado" not in caplog.text
     assert "TelegramError" in caplog.text and TOKEN not in caplog.text
+
+
+# --- E2 Task 10: conversa livre no laço do bot ---
+
+class _Ai:
+    def __init__(self, result):
+        self.result = result
+        self.prompts = []
+
+    def ask(self, system, prompt, schema):
+        self.prompts.append(prompt)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _text(n, text):
+    return {"update_id": n, "message": {"message_id": 1, "chat": {"id": 7}, "text": text}}
+
+
+def test_iteration_free_text_goes_to_ai_and_commands_do_not(conn):
+    from fin.chat.claude_cli import AiResult
+    ai = _Ai(AiResult({"reply": "resposta da IA", "proposal": None, "query": None}, "resposta da IA"))
+    c = FakeClient([[_text(10, "como estão meus gastos?"), upd(11)]])
+    c.send_chat_action = lambda chat, action: None
+    bot_iteration(conn, c, 7, NOW, ai=ai)
+    assert c.sent[0] == "resposta da IA" and c.sent[1].startswith("Comandos:")
+    assert len(ai.prompts) == 1  # /ajuda não chamou a IA
+
+
+def test_iteration_ai_failure_does_not_break_loop(conn):
+    from fin.chat.claude_cli import AiTimeout
+    c = FakeClient([[_text(10, "oi"), upd(11)]])
+    c.send_chat_action = lambda chat, action: None
+    bot_iteration(conn, c, 7, NOW, ai=_Ai(AiTimeout("x")))
+    assert "Não consegui responder agora" in c.sent[0] and offset(conn) == "12"
+
+
+def test_iteration_expires_old_proposals_and_purges_old_chat(conn):
+    conn.execute("INSERT INTO proposals(kind, payload_json, summary, status, created_at,"
+                 " expires_at) VALUES ('set_budget','{}','s','pending',"
+                 "'2026-11-08T10:00:00+00:00','2026-11-09T10:00:00+00:00')")
+    conn.execute("INSERT INTO chat_messages(day, role, text, created_at)"
+                 " VALUES ('2026-09-01','user','velha','2026-09-01T10:00:00+00:00')")
+    bot_iteration(conn, FakeClient([[]]), 7, NOW)
+    assert conn.execute("select status from proposals").fetchone()[0] == "expired"
+    assert conn.execute("select count(*) from chat_messages").fetchone()[0] == 0

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from fin.chat import history, proposals
 from fin.config import TelegramSettings
 from fin.db import connect, migrate
 from fin.telegram.client import TelegramClient, TelegramError
@@ -41,7 +42,7 @@ def _write_offset(conn, offset: int) -> None:
 
 
 def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
-                  cfg: VigiaConfig = VigiaConfig(), poll_timeout: int = 25) -> None:
+                  cfg: VigiaConfig = VigiaConfig(), poll_timeout: int = 25, ai=None) -> None:
     """Uma rodada: busca updates, trata cada um, avança o offset e entrega a outbox.
 
     Update com erro inesperado é descartado (rollback) e pulado: o offset avança mesmo assim,
@@ -49,12 +50,14 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
     Nenhuma escrita fica pendente durante chamada HTTP: commit antes de cada uma.
     """
     today = now_utc.astimezone(_TZ).date()
+    proposals.expire_due(conn, now_utc)  # propostas vencidas (24 h) deixam de valer
+    history.purge_old(conn, now_utc)  # conversa guardada por 30 dias
     conn.commit()
     updates = client.get_updates(_read_offset(conn), poll_timeout)
     for update in updates:
         update_id = update["update_id"]
         try:
-            handle_update(conn, client, chat_id, update, today, now_utc, conn.commit)
+            handle_update(conn, client, chat_id, update, today, now_utc, conn.commit, ai=ai)
         except Exception as exc:  # noqa: BLE001 - log só com tipo e id, nunca o conteúdo
             conn.rollback()
             log.error("update %s descartado: %s", update_id, type(exc).__name__)
@@ -69,7 +72,7 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
 def run_bot(settings: TelegramSettings, client=None,
             clock: Callable[[], datetime] = _utc_now,
             sleep: Callable[[float], None] = time.sleep,
-            max_iterations: int | None = None) -> None:
+            max_iterations: int | None = None, ai=None) -> None:
     """Laço infinito (ou `max_iterations` rodadas).
 
     Qualquer erro de uma rodada (API do Telegram, SQLite travado pelo sync, inesperado) vira
@@ -91,7 +94,7 @@ def run_bot(settings: TelegramSettings, client=None,
                 if not migrated:
                     migrate(conn)
                     migrated = True
-                bot_iteration(conn, client, settings.chat_id, clock())
+                bot_iteration(conn, client, settings.chat_id, clock(), ai=ai)
             except TelegramError as err:  # o texto do TelegramError não tem token
                 wait = err.retry_after or backoff
                 log.error("erro do Telegram (%s); nova tentativa em %ss", err, wait)

@@ -13,10 +13,12 @@ from datetime import date, datetime
 from fin import queries
 from fin.cli import _MONTH_RE
 from fin.chat import proposals
+from fin.chat import service as chat_service
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
 from fin.organizer.budget import budget_status
 from fin.telegram.client import TelegramError
+from fin.telegram.delivery import split_text
 from fin.vigia.rules import item_accounts_label
 
 log = logging.getLogger("fin.handlers")
@@ -150,13 +152,35 @@ def _no_commit() -> None:
     pass
 
 
+def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, today: date,
+               now_utc: datetime, commit: Callable[[], None]) -> None:
+    """Pergunta livre: `typing`, serviço de conversa e, se há proposta, botões Salvar/Cancelar."""
+    try:
+        client.send_chat_action(chat_id, "typing")
+    except TelegramError:
+        pass  # só o "digitando..."; a resposta segue
+    reply = chat_service.answer(conn, ai, text, today, now_utc, commit)
+    parts = split_text(reply.text)
+    message_id = None
+    for i, part in enumerate(parts):
+        buttons = None
+        if reply.proposal_id is not None and i == len(parts) - 1:
+            buttons = [[("Salvar ✅", f"pr:ok:{reply.proposal_id}"),
+                        ("Cancelar", f"pr:no:{reply.proposal_id}")]]
+        message_id = client.send_message(chat_id, part, buttons)
+    if reply.proposal_id is not None and message_id is not None:
+        proposals.set_message_id(conn, reply.proposal_id, message_id)
+        commit()
+
+
 def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
                   today: date, now_utc: datetime,
-                  commit: Callable[[], None] = _no_commit) -> None:
+                  commit: Callable[[], None] = _no_commit, ai=None) -> None:
     """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado.
 
     `commit` (o laço do bot passa conn.commit) é chamado depois de gravar o silêncio e antes
-    da chamada HTTP, para nenhuma escrita ficar pendente durante a rede.
+    da chamada HTTP, para nenhuma escrita ficar pendente durante a rede. `ai` (um ClaudeCli)
+    liga a conversa livre; sem ele, texto que não é comando recebe o aviso `LIVRE`.
     """
     message = update.get("message")
     if message is not None:
@@ -166,8 +190,11 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if not text or not text.strip():
             return
         text = text.strip()
-        reply = _command(conn, text, today) if text.startswith("/") else LIVRE
-        client.send_message(chat_id, reply)
+        if text.startswith("/") or ai is None:
+            reply = _command(conn, text, today) if text.startswith("/") else LIVRE
+            client.send_message(chat_id, reply)
+            return
+        _free_text(conn, client, chat_id, ai, text, today, now_utc, commit)
         return
     query = update.get("callback_query")
     if query is not None:
