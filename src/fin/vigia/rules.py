@@ -116,8 +116,8 @@ def _spending_rows(conn, where: str) -> list[sqlite3.Row]:
         SELECT v.id, v.account_id, v.date, v.description, v.amount_cents, v.status,
                v.total_installments, v.category, a.name AS account_name
           FROM v_transactions v JOIN accounts a ON a.id = v.account_id
-         WHERE {_VISIBLE} AND {_NOT_EXCLUDED} AND fold(v.category) NOT IN ({marks})
-           AND {where}
+         WHERE {_VISIBLE} AND {_NOT_EXCLUDED} AND v.weight_pct > 0
+           AND fold(v.category) NOT IN ({marks}) AND {where}
          ORDER BY v.date, v.id""", tuple(_EXCLUDED_FOLDED)).fetchall()
 
 

@@ -8,6 +8,7 @@ só se a proposta ainda está pendente e não venceu. Sem commit aqui: quem cham
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -30,6 +31,7 @@ _FIELDS = {
     "add_category_rule": {"pattern", "category"},
     "add_watch_rule": {"target_kind", "target", "limit_cents", "period"},
     "set_account_share": {"account", "weight_pct"},
+    "set_card_share": {"account", "card", "weight_pct"},
 }
 MIN_WATCH_CENTS = 1_000  # R$ 10,00
 
@@ -82,6 +84,8 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
         return _parse_watch(conn, raw)
     if kind == "set_account_share":
         return _parse_share(conn, raw)
+    if kind == "set_card_share":
+        return _parse_card_share(conn, raw)
     pattern, category = raw["pattern"], raw["category"]
     if not isinstance(pattern, str):
         return ProposalError("texto da regra inválido")
@@ -127,6 +131,74 @@ def _parse_share(conn: sqlite3.Connection, raw: dict) -> ValidProposal | Proposa
     if current == pct:
         return ProposalError(f"{label} já está assim ({pct}% é seu)")
     return ValidProposal("set_account_share", {"account": label, "weight_pct": pct})
+
+
+_CARD_TAIL_RE = re.compile(r"(?:final\s*)?(\d{2,8})")
+_CARD_ALIAS_RE = re.compile(r"cartao\s*(\d{1,2})")
+
+
+def _card_current(conn: sqlite3.Connection, account_id: int, tail: str) -> int:
+    return queries.card_weights(conn).get(
+        (account_id, tail), queries.account_weights(conn).get(account_id, 100))
+
+
+def _parse_card_share(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
+    pct, card = raw["weight_pct"], raw["card"]
+    if type(pct) is not int or not 0 <= pct <= 100:
+        return ProposalError("percentual inválido (0 a 100)")
+    account_id, label = resolve_account(conn, raw["account"])
+    if account_id is None:
+        return ProposalError(label)
+    kind = conn.execute("SELECT type FROM accounts WHERE id = ?", (account_id,)).fetchone()[0]
+    if kind != "CREDIT":
+        return ProposalError(f"{label} não é um cartão")
+    if not isinstance(card, str) or not card.strip():
+        return ProposalError("cartão não informado")
+    text = fold(card.strip())
+    tails = queries.card_tails(conn, account_id)
+    if not tails:
+        return ProposalError("ainda não identifiquei os cartões dessa conta")
+    alias = _CARD_ALIAS_RE.fullmatch(text)
+    digits = _CARD_TAIL_RE.fullmatch(text)
+    if alias is not None:
+        n = int(alias.group(1))
+        tail = tails[n - 1] if 1 <= n <= len(tails) else None
+    else:
+        tail = digits.group(1) if digits is not None and digits.group(1) in tails else None
+    if tail is None:
+        return ProposalError("cartão desconhecido nessa conta")
+    if account_id in queries.account_weights(conn) and queries.account_weights(conn)[account_id] == 0:
+        return ProposalError(f"{label} inteira já está como 'não é minha'")
+    own = queries.card_weights(conn).get((account_id, tail))
+    if (pct == 100 and own is None) or own == pct or (own is None and pct == _card_current(
+            conn, account_id, tail)):
+        return ProposalError("esse cartão já está assim")
+    return ValidProposal("set_card_share", {"account": label, "card": tail, "weight_pct": pct})
+
+
+def _card_alias(conn: sqlite3.Connection, account_id: int, tail: str) -> str:
+    return f"cartão {queries.card_tails(conn, account_id).index(tail) + 1}"
+
+
+def _card_share_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
+    account_id, label = resolve_account(conn, pl["account"])
+    alias = _card_alias(conn, account_id, pl["card"])
+    info = next(c for c in queries.cards(conn, today)
+                if c["account_id"] == account_id and c["tail"] == pl["card"])
+    current, pct = _card_current(conn, account_id, pl["card"]), pl["weight_pct"]
+    new = pct if pct < 100 else queries.account_weights(conn).get(account_id, 100)
+    raw = info["month_cents"]
+    mine = lambda w: format_brl(max(round(raw * w / 100), 0))  # noqa: E731
+    shops = ", ".join(info["merchants"]) or "sem compras recentes"
+    if pct == 0:
+        what = "passa a NÃO SER SEU: fica fora de gastos, orçamento e avisos"
+    elif pct == 100:
+        what = "volta a seguir o peso da conta"
+    else:
+        what = f"passa a contar só {pct}% como seu"
+    return (f"{label}, {alias} (compras recentes: {shops}): hoje conta {current}% como seu;"
+            f" {what}. Gasto dele neste mês: {format_brl(max(raw, 0))} no total; contava"
+            f" {mine(current)}, passa a contar {mine(new)}. A fatura continua aparecendo inteira.")
 
 
 def _parse_watch(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
@@ -181,6 +253,8 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
                 f" volta para {back}.")
     if p.kind == "set_account_share":
         return _share_summary(conn, pl, today)
+    if p.kind == "set_card_share":
+        return _card_share_summary(conn, pl, today)
     if p.kind == "add_watch_rule":
         rule = watch.WatchRule(0, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"])
         spent = watch.spent_cents(conn, rule, today)
@@ -261,6 +335,8 @@ def _target_key(kind: str, payload: dict) -> str:
         return f"{payload['target_kind']}:{payload['target']}:{payload['period']}"
     if kind == "set_account_share":
         return fold(payload["account"])
+    if kind == "set_card_share":
+        return f"{fold(payload['account'])}:{payload['card']}"
     return payload["category"]
 
 
@@ -327,6 +403,22 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
                 (account_id, pl["weight_pct"], _iso(now_utc)))
             msg = (f"Salvo: {label} agora não é sua (fora dos gastos)." if pl["weight_pct"] == 0
                    else f"Salvo: {label} compartilhada, {pl['weight_pct']}% é seu.")
+    elif again.kind == "set_card_share":
+        account_id, label = resolve_account(conn, pl["account"])
+        alias = _card_alias(conn, account_id, pl["card"])
+        if pl["weight_pct"] == 100:
+            conn.execute("DELETE FROM card_weights WHERE account_id = ? AND card_tail = ?",
+                         (account_id, pl["card"]))
+            msg = f"Salvo: {alias} de {label} volta a seguir o peso da conta."
+        else:
+            conn.execute(
+                "INSERT INTO card_weights(account_id, card_tail, weight_pct, created_at)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(account_id, card_tail) DO UPDATE SET"
+                " weight_pct = excluded.weight_pct, created_at = excluded.created_at",
+                (account_id, pl["card"], pl["weight_pct"], _iso(now_utc)))
+            msg = (f"Salvo: {alias} de {label} agora não é seu (fora dos gastos)."
+                   if pl["weight_pct"] == 0
+                   else f"Salvo: {alias} de {label}, {pl['weight_pct']}% é seu.")
     elif again.kind == "add_watch_rule":
         watch.add_rule(conn, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"],
                        now_utc)

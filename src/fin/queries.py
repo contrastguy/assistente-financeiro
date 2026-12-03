@@ -76,6 +76,11 @@ def weight_tag(weight: int | None) -> str:
     return " [não é meu: fora dos gastos]" if weight == 0 else f" [compartilhado: {weight}% é meu]"
 
 
+def card_weights(conn: sqlite3.Connection) -> dict[tuple[int, str], int]:
+    return {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT account_id, card_tail, weight_pct FROM card_weights")}
+
+
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
@@ -109,6 +114,68 @@ def spending(conn: sqlite3.Connection, month: str) -> list[dict]:
     out = [r for r in rows if r["total_cents"] > 0]
     out.sort(key=lambda r: (-r["total_cents"], r["category"]))
     return out
+
+
+def cards(conn: sqlite3.Connection, today: date) -> list[dict]:
+    """Cartões identificados pelo final (Pluggy: creditCardMetadata.cardNumber), por conta de
+    cartão visível. `alias` ("cartão 1", "cartão 2"...) é a forma que a IA enxerga: o final só
+    aparece aqui, para o usuário. Gasto do mês com as mesmas exclusões de `spending`;
+    `weight_pct` é o efetivo (peso do cartão, senão o da conta); `merchants` = maiores
+    estabelecimentos dos últimos 90 dias."""
+    from fin.chat.mask import clean_description  # evita ciclo no topo do módulo
+
+    month = today.strftime("%Y-%m")
+    since = (today - timedelta(days=90)).isoformat()
+    folded = sorted({fold(c) for c in EXCLUDED_FROM_SPENDING})
+    marks = ",".join("?" * len(folded))
+    rows = _rows(conn, f"""
+        SELECT a.id AS account_id, tc.card_tail AS tail, MIN(v.date) AS first_date,
+               COALESCE(SUM(CASE WHEN substr(v.date, 1, 7) = ? AND fold(v.category) NOT IN ({marks})
+                                 THEN -v.amount_cents END), 0) AS month_cents,
+               COALESCE(SUM(CASE WHEN substr(v.date, 1, 7) = ? AND fold(v.category) NOT IN ({marks})
+                                 THEN -v.my_cents END), 0) AS my_month_cents
+          FROM transaction_cards tc
+          JOIN v_transactions v ON v.id = tc.transaction_id
+          JOIN accounts a ON a.id = v.account_id
+         WHERE {_VISIBLE} AND a.type = 'CREDIT'
+         GROUP BY a.id, tc.card_tail
+         ORDER BY a.id, first_date, tc.card_tail""", (month, *folded, month, *folded))
+    own, acct = card_weights(conn), account_weights(conn)
+    seq: dict[int, int] = {}
+    for r in rows:
+        seq[r["account_id"]] = seq.get(r["account_id"], 0) + 1
+        r["alias"] = f"cartão {seq[r['account_id']]}"
+        r["weight_pct"] = own.get((r["account_id"], r["tail"]), acct.get(r["account_id"], 100))
+        spent = conn.execute(
+            f"""SELECT v.description, SUM(-v.amount_cents) AS total FROM transaction_cards tc
+                  JOIN v_transactions v ON v.id = tc.transaction_id
+                 WHERE v.account_id = ? AND tc.card_tail = ? AND v.date >= ?
+                   AND v.amount_cents < 0 AND fold(v.category) NOT IN ({marks})
+                 GROUP BY v.description ORDER BY total DESC, v.description LIMIT 3""",
+            (r["account_id"], r["tail"], since, *folded)).fetchall()
+        r["merchants"] = [clean_description(x["description"], 40) for x in spent]
+    return rows
+
+
+def card_tails(conn: sqlite3.Connection, account_id: int) -> list[str]:
+    """Finais da conta de cartão, na ordem dos apelidos ("cartão 1" = o primeiro)."""
+    return [r[0] for r in conn.execute(
+        "SELECT tc.card_tail FROM transaction_cards tc JOIN transactions t"
+        " ON t.id = tc.transaction_id WHERE t.account_id = ? AND t.duplicate_of IS NULL"
+        " GROUP BY tc.card_tail ORDER BY MIN(t.date), tc.card_tail", (account_id,))]
+
+
+def cards_untagged_cents(conn: sqlite3.Connection, today: date) -> int:
+    """Gasto do mês em contas de cartão cujas transações ainda não trazem o final."""
+    folded = sorted({fold(c) for c in EXCLUDED_FROM_SPENDING})
+    marks = ",".join("?" * len(folded))
+    return conn.execute(f"""
+        SELECT COALESCE(SUM(-v.amount_cents), 0) FROM v_transactions v
+          JOIN accounts a ON a.id = v.account_id
+         WHERE {_VISIBLE} AND a.type = 'CREDIT' AND substr(v.date, 1, 7) = ?
+           AND fold(v.category) NOT IN ({marks})
+           AND NOT EXISTS (SELECT 1 FROM transaction_cards tc WHERE tc.transaction_id = v.id)
+        """, (today.strftime("%Y-%m"), *folded)).fetchone()[0]
 
 
 def upcoming_bills(conn: sqlite3.Connection, today: date) -> list[dict]:
