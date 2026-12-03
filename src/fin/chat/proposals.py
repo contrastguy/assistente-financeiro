@@ -12,6 +12,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
+from fin import queries
 from fin.categories import add_rule
 from fin.chat.mask import clean_description
 from fin.fmt import format_brl
@@ -28,6 +29,7 @@ _FIELDS = {
     "clear_budget": {"category"},
     "add_category_rule": {"pattern", "category"},
     "add_watch_rule": {"target_kind", "target", "limit_cents", "period"},
+    "set_account_share": {"account", "weight_pct"},
 }
 MIN_WATCH_CENTS = 1_000  # R$ 10,00
 
@@ -78,6 +80,8 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
         return ValidProposal(kind, {"category": cat})
     if kind == "add_watch_rule":
         return _parse_watch(conn, raw)
+    if kind == "set_account_share":
+        return _parse_share(conn, raw)
     pattern, category = raw["pattern"], raw["category"]
     if not isinstance(pattern, str):
         return ProposalError("texto da regra inválido")
@@ -94,6 +98,35 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
             for r in conn.execute("SELECT pattern, category FROM category_rules")):
         return ProposalError("essa regra já existe")
     return ValidProposal(kind, {"pattern": pattern, "category": cat})
+
+
+def resolve_account(conn: sqlite3.Connection, name: object) -> tuple[int | None, str]:
+    """(id, rótulo) da conta visível citada, ou (None, motivo). Nome repetido é ambíguo: a IA
+    precisa citar o rótulo completo (ex.: 'Banco X (poupança)')."""
+    if not isinstance(name, str) or not name.strip():
+        return None, "conta não informada"
+    target = fold(name.strip())
+    labels = queries.account_labels(conn)
+    exact = [i for i, label in labels.items() if fold(label) == target]
+    if len(exact) == 1:
+        return exact[0], labels[exact[0]]
+    same_name = [i for i, label in labels.items() if fold(label).startswith(target)]
+    if len(same_name) > 1:
+        return None, "conta ambígua (" + "; ".join(labels[i] for i in same_name) + ")"
+    return None, "conta desconhecida"
+
+
+def _parse_share(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
+    pct = raw["weight_pct"]
+    if type(pct) is not int or not 0 <= pct <= 100:
+        return ProposalError("percentual inválido (0 a 100)")
+    account_id, label = resolve_account(conn, raw["account"])
+    if account_id is None:
+        return ProposalError(label)
+    current = queries.account_weights(conn).get(account_id, 100)
+    if current == pct:
+        return ProposalError(f"{label} já está assim ({pct}% é seu)")
+    return ValidProposal("set_account_share", {"account": label, "weight_pct": pct})
 
 
 def _parse_watch(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
@@ -146,6 +179,8 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
         back = f"{format_brl(auto)} (automático)" if auto else "sem orçamento (não há base automática)"
         return (f"Remover o ajuste manual de {pl['category']} ({format_brl(manual)}):"
                 f" volta para {back}.")
+    if p.kind == "set_account_share":
+        return _share_summary(conn, pl, today)
     if p.kind == "add_watch_rule":
         rule = watch.WatchRule(0, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"])
         spent = watch.spent_cents(conn, rule, today)
@@ -155,6 +190,28 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
                 f" ({spent * 100 // rule.limit_cents}%). O aviso sai depois da próxima coleta,"
                 f" uma vez por {unit}. Remova quando quiser em /vigias.")
     return _rule_summary(conn, pl, today)
+
+
+def _share_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
+    account_id, label = resolve_account(conn, pl["account"])
+    pct = pl["weight_pct"]
+    current = queries.account_weights(conn).get(account_id, 100)
+    raw = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN a.type = 'CREDIT' OR v.amount_cents < 0"
+        " THEN -v.amount_cents ELSE 0 END), 0) FROM v_transactions v"
+        " JOIN accounts a ON a.id = v.account_id"
+        " WHERE v.account_id = ? AND substr(v.date, 1, 7) = ?",
+        (account_id, today.strftime("%Y-%m"))).fetchone()[0]
+    mine = lambda w: format_brl(max(round(raw * w / 100), 0))  # noqa: E731
+    if pct == 0:
+        what = "passa a NÃO SER SUA: fica fora de gastos, orçamento, avisos e faturas a vencer"
+    elif pct == 100:
+        what = "volta a contar 100% como sua"
+    else:
+        what = (f"passa a ser compartilhada: só {pct}% dos gastos contam como seus"
+                " (a fatura continua aparecendo inteira)")
+    return (f"Conta {label}: hoje conta {current}% como sua; {what}. Gasto dela neste mês:"
+            f" {format_brl(max(raw, 0))} no total; contava {mine(current)}, passa a contar {mine(pct)}.")
 
 
 def _rule_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
@@ -202,6 +259,8 @@ def _target_key(kind: str, payload: dict) -> str:
         return payload["pattern"]
     if kind == "add_watch_rule":
         return f"{payload['target_kind']}:{payload['target']}:{payload['period']}"
+    if kind == "set_account_share":
+        return fold(payload["account"])
     return payload["category"]
 
 
@@ -255,6 +314,19 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
     elif again.kind == "clear_budget":
         bud.clear_override(conn, pl["category"])
         msg = f"Salvo: {pl['category']} voltou ao orçamento automático."
+    elif again.kind == "set_account_share":
+        account_id, label = resolve_account(conn, pl["account"])
+        if pl["weight_pct"] == 100:
+            conn.execute("DELETE FROM account_weights WHERE account_id = ?", (account_id,))
+            msg = f"Salvo: {label} volta a contar 100% como sua."
+        else:
+            conn.execute(
+                "INSERT INTO account_weights(account_id, weight_pct, created_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(account_id) DO UPDATE SET weight_pct = excluded.weight_pct,"
+                " created_at = excluded.created_at",
+                (account_id, pl["weight_pct"], _iso(now_utc)))
+            msg = (f"Salvo: {label} agora não é sua (fora dos gastos)." if pl["weight_pct"] == 0
+                   else f"Salvo: {label} compartilhada, {pl['weight_pct']}% é seu.")
     elif again.kind == "add_watch_rule":
         watch.add_rule(conn, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"],
                        now_utc)

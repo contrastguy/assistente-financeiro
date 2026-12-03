@@ -256,3 +256,70 @@ def test_newer_watch_proposal_cancels_older_for_same_target(db):
     b = pr.create(db, ok(db, {**WATCH, "limit_cents": 50000}), NOW, TODAY)
     st = dict(db.execute("select id, status from proposals").fetchall())
     assert st[a] == "cancelled" and st[b] == "pending"
+
+
+# --- conta "não meu" / "compartilhado" (5º tipo) ---
+
+def _accounts(db):
+    add_account(db, name="Banco X", subtype="SAVINGS_ACCOUNT")  # id 2; id 1 = "Conta"
+    add_account(db, name="Cartão da mãe", type="CREDIT", subtype="CREDIT_CARD")  # id 3
+    add_account(db, name="Banco X", subtype="CHECKING_ACCOUNT")  # id 4
+    return db
+
+
+SHARE = {"kind": "set_account_share", "account": "cartão da mãe", "weight_pct": 0}
+
+
+def test_share_valid_normalizes_label_and_summarizes(db):
+    _accounts(db)
+    add_tx(db, 3, "2026-12-01", "LOJA", -20000, category="Shopping")
+    p = ok(db, SHARE)
+    assert p.payload == {"account": "Cartão da mãe", "weight_pct": 0}
+    s = pr.render_summary(db, p, date(2026, 12, 2))
+    assert "Conta Cartão da mãe: hoje conta 100% como sua; passa a NÃO SER SUA" in s
+    assert "Gasto dela neste mês: R$ 200,00 no total; contava R$ 200,00, passa a contar R$ 0,00." in s
+    half = ok(db, {**SHARE, "weight_pct": 50})
+    assert "compartilhada: só 50%" in pr.render_summary(db, half, date(2026, 12, 2))
+    assert "passa a contar R$ 100,00" in pr.render_summary(db, half, date(2026, 12, 2))
+
+
+def test_share_ambiguous_and_unknown_accounts_rejected(db):
+    _accounts(db)
+    assert "ambígua" in bad(db, {**SHARE, "account": "Banco X"}).reason
+    assert "Banco X (poupança)" in bad(db, {**SHARE, "account": "banco x"}).reason
+    ok(db, {**SHARE, "account": "banco x (poupança)"})
+    assert bad(db, {**SHARE, "account": "Cartão que não existe"}).reason == "conta desconhecida"
+
+
+@pytest.mark.parametrize("patch", [
+    {"weight_pct": -1}, {"weight_pct": 101}, {"weight_pct": "0"}, {"weight_pct": True},
+    {"weight_pct": 50.5}, {"account": None}, {"account": 5}, {"account": "   "}, {"extra": 1},
+])
+def test_share_invalid_values_rejected(db, patch):
+    _accounts(db)
+    bad(db, {**SHARE, **patch})
+    assert db.execute("select count(*) from proposals").fetchone()[0] == 0
+
+
+def test_share_apply_set_update_and_restore(db):
+    _accounts(db)
+    pid = pr.create(db, ok(db, SHARE), NOW, TODAY)
+    assert pr.apply(db, pid, NOW).message == "Salvo: Cartão da mãe agora não é sua (fora dos gastos)."
+    assert dict(db.execute("select account_id, weight_pct from account_weights").fetchall()) == {3: 0}
+    assert pr.apply(db, pid, NOW).status == "already_decided"
+    bad(db, SHARE)  # já está assim
+    pid = pr.create(db, ok(db, {**SHARE, "weight_pct": 50}), NOW, TODAY)
+    assert "compartilhada, 50% é seu" in pr.apply(db, pid, NOW).message
+    assert dict(db.execute("select account_id, weight_pct from account_weights").fetchall()) == {3: 50}
+    pid = pr.create(db, ok(db, {**SHARE, "weight_pct": 100}), NOW, TODAY)
+    assert "volta a contar 100%" in pr.apply(db, pid, NOW).message
+    assert db.execute("select count(*) from account_weights").fetchone()[0] == 0
+    bad(db, {**SHARE, "weight_pct": 100})  # já é 100%
+
+
+def test_share_apply_revalidates_if_account_disappears(db):
+    _accounts(db)
+    pid = pr.create(db, ok(db, SHARE), NOW, TODAY)
+    db.execute("update items set active = 0")  # contas do Pluggy deixam de ser visíveis
+    r = pr.apply(db, pid, NOW)
+    assert r.status == "invalid" and db.execute("select count(*) from account_weights").fetchone()[0] == 0
