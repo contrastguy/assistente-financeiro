@@ -70,3 +70,16 @@ uv run python -m fin bot
 ```
 
 Ctrl+C encerra. Depois, para voltar ao normal: `Start-ScheduledTask fin-bot`.
+
+## 7. Conversa livre e orçamento (E2)
+
+- **Pergunta livre:** qualquer texto que não comece com `/` vai para a IA (`claude -p`, Sonnet, pela sua assinatura). Ela responde com os números do banco. Se precisar de mais transações do que o contexto traz (últimos 30 dias), pede uma consulta e o código a executa (2ª chamada). Cada resposta leva de 4 a ~15 s e consome ~US$ 0,04 de uso do plano; o limite é de **15 perguntas por hora e 60 por dia**.
+- **Alterar algo:** a IA só propõe. O bot mostra o resumo exato (gerado pelo código) com **Salvar / Cancelar**. Só o toque grava. A proposta expira em 24 h. Vale para: ajustar o orçamento de uma categoria (vale todo mês até desfazer), voltar ao automático e criar regra de categoria (só para categorias que já existem).
+- **`/orcamento [AAAA-MM]`:** gasto do mês contra o orçamento (automático = mediana dos 6 meses completos; `(ajustado)` = ajuste manual). O Vigia avisa no resumo quando uma categoria passa de **120%** (automático) ou **100%** (ajustado), uma vez por mês, só para orçamentos de pelo menos R$ 100.
+- **Conexão com o banco:** o alerta urgente só sai na **2ª falha seguida** de coleta (falha de rede passageira espera o próximo sync). Alerta antigo de conexão que já voltou a OK é descartado antes de enviar.
+- **Testar sem Telegram:** `uv run python -m fin ask "quanto gastei com restaurantes?"` mostra resposta, tokens e custo. Proposta feita assim vai para a fila do Telegram com os botões.
+
+### Privacidade da conversa
+
+Vai para a IA: saldos e faturas por nome de conta, gasto por categoria, orçamento e transações (data, valor, descrição, categoria, conta). Antes de sair, CPF/CNPJ (inclusive parcial), e-mail, telefone, chave PIX aleatória e números longos são trocados por `[cpf]`, `[email]`, etc. **Nunca** vão: token, `.env`, credenciais e ids da Pluggy, número ou final de conta/cartão. A IA roda sem nenhuma ferramenta (sem Bash, arquivos, web ou MCP) e sem herdar suas configurações do Claude Code. A conversa do dia fica no SQLite local (tabela `chat_messages`, apagada após 30 dias); o consumo, sem conteúdo, em `ai_calls`.
+
