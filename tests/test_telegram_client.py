@@ -114,3 +114,22 @@ def test_send_chat_action_and_remove_buttons():
         assert json.loads(a.calls[0].request.content) == {"chat_id": 7, "action": "typing"}
         assert json.loads(e.calls[0].request.content) == {
             "chat_id": 7, "message_id": 9, "reply_markup": {"inline_keyboard": []}}
+
+
+@respx.mock(base_url=BASE)
+def test_send_photo_is_multipart_with_png_and_caption(respx_mock, client):
+    route = respx_mock.post(f"{URL}/sendPhoto").respond(json={"ok": True, "result": {"message_id": 5}})
+    assert client.send_photo(7, b"\x89PNGdata", "legenda") == 5
+    req = route.calls.last.request
+    assert req.headers["content-type"].startswith("multipart/form-data")
+    body = req.content
+    assert b'name="chat_id"' in body and b"\r\n7\r\n" in body and b"legenda" in body
+    assert b'filename="grafico.png"' in body and b"image/png" in body and b"\x89PNGdata" in body
+
+
+@respx.mock(base_url=BASE)
+def test_send_photo_error_has_no_token(respx_mock, client):
+    respx_mock.post(f"{URL}/sendPhoto").respond(status_code=400, json={"ok": False, "description": "bad"})
+    with pytest.raises(TelegramError) as err:
+        client.send_photo(7, b"x")
+    assert TOKEN not in str(err.value)

@@ -35,6 +35,7 @@ EMPTY = "Não entendi. Pode reformular?"
 class ChatReply:
     text: str
     proposal_id: int | None = None
+    chart: bytes | None = None
 
 
 def _no_commit() -> None:
@@ -91,7 +92,7 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             reply = "\n\n".join(x for x in (done.body, done.premises) if x)
             history.save_message(conn, "assistant", reply, now_utc)
             commit()
-            return ChatReply(reply)
+            return ChatReply(reply, None, done.chart)
         commit()
         return ChatReply(FALLBACK)
 
@@ -119,4 +120,4 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             reply = f"{reply}\n\n(Não consegui montar uma alteração válida: {parsed.reason}.)"
     history.save_message(conn, "assistant", reply, now_utc)
     commit()
-    return ChatReply(reply, proposal_id)
+    return ChatReply(reply, proposal_id, done.chart if done is not None else None)

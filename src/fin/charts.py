@@ -1,0 +1,200 @@
+"""Gráficos PNG gerados localmente, só com a biblioteca padrão (zlib + struct).
+
+Sem Pillow/matplotlib de propósito: são extensões compiladas não assinadas (o Smart App Control do
+Windows pode bloqueá-las) e mexeriam no .venv. O texto usa uma fonte bitmap 5x7 própria (maiúsculas,
+dígitos e alguns símbolos; o resto vira espaço).
+"""
+from __future__ import annotations
+
+import struct
+import unicodedata
+import zlib
+
+WHITE, GRID, AXIS = (255, 255, 255), (228, 228, 228), (60, 60, 60)
+BAND, LINE, ALT, TARGET, BAR_BG, BAR = ((198, 219, 239), (31, 78, 121), (130, 130, 130),
+                                        (200, 40, 40), (232, 232, 232), (46, 125, 50))
+
+_GLYPHS = {
+    "A": ".###.|#...#|#...#|#####|#...#|#...#|#...#", "B": "####.|#...#|#...#|####.|#...#|#...#|####.",
+    "C": ".###.|#...#|#....|#....|#....|#...#|.###.", "D": "####.|#...#|#...#|#...#|#...#|#...#|####.",
+    "E": "#####|#....|#....|####.|#....|#....|#####", "F": "#####|#....|#....|####.|#....|#....|#....",
+    "G": ".###.|#...#|#....|#.###|#...#|#...#|.####", "H": "#...#|#...#|#...#|#####|#...#|#...#|#...#",
+    "I": ".###.|..#..|..#..|..#..|..#..|..#..|.###.", "J": "..###|...#.|...#.|...#.|...#.|#..#.|.##..",
+    "K": "#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#", "L": "#....|#....|#....|#....|#....|#....|#####",
+    "M": "#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#", "N": "#...#|##..#|#.#.#|#..##|#...#|#...#|#...#",
+    "O": ".###.|#...#|#...#|#...#|#...#|#...#|.###.", "P": "####.|#...#|#...#|####.|#....|#....|#....",
+    "Q": ".###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#", "R": "####.|#...#|#...#|####.|#.#..|#..#.|#...#",
+    "S": ".####|#....|#....|.###.|....#|....#|####.", "T": "#####|..#..|..#..|..#..|..#..|..#..|..#..",
+    "U": "#...#|#...#|#...#|#...#|#...#|#...#|.###.", "V": "#...#|#...#|#...#|#...#|#...#|.#.#.|..#..",
+    "W": "#...#|#...#|#...#|#.#.#|#.#.#|##.##|#...#", "X": "#...#|#...#|.#.#.|..#..|.#.#.|#...#|#...#",
+    "Y": "#...#|#...#|.#.#.|..#..|..#..|..#..|..#..", "Z": "#####|....#|...#.|..#..|.#...|#....|#####",
+    "0": ".###.|#...#|#..##|#.#.#|##..#|#...#|.###.", "1": "..#..|.##..|..#..|..#..|..#..|..#..|.###.",
+    "2": ".###.|#...#|....#|...#.|..#..|.#...|#####", "3": "#####|...#.|..#..|...#.|....#|#...#|.###.",
+    "4": "...#.|..##.|.#.#.|#..#.|#####|...#.|...#.", "5": "#####|#....|####.|....#|....#|#...#|.###.",
+    "6": "..##.|.#...|#....|####.|#...#|#...#|.###.", "7": "#####|....#|...#.|..#..|.#...|.#...|.#...",
+    "8": ".###.|#...#|#...#|.###.|#...#|#...#|.###.", "9": ".###.|#...#|#...#|.####|....#|...#.|.##..",
+    ".": ".....|.....|.....|.....|.....|.##..|.##..", ",": ".....|.....|.....|.....|..#..|..#..|.#...",
+    "%": "##..#|##.#.|...#.|..#..|.#...|.#.##|#..##", "$": "..#..|.####|#.#..|.###.|..#.#|####.|..#..",
+    "-": ".....|.....|.....|#####|.....|.....|.....", "/": "....#|...#.|...#.|..#..|.#...|.#...|#....",
+    "?": ".###.|#...#|....#|...#.|..#..|.....|..#..", " ": ".....|.....|.....|.....|.....|.....|.....",
+}
+GLYPHS = {k: v.split("|") for k, v in _GLYPHS.items()}
+
+
+def _clean(text: str) -> str:
+    base = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().upper()
+    return "".join(c if c in GLYPHS else "?" if c.isprintable() and not c.isspace() else " "
+                   for c in base)
+
+
+class Canvas:
+    def __init__(self, width: int, height: int, bg: tuple[int, int, int] = WHITE):
+        self.w, self.h = width, height
+        self.px = bytearray(bytes(bg) * (width * height))
+
+    def set(self, x: int, y: int, color: tuple[int, int, int]) -> None:
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(color)
+
+    def get(self, x: int, y: int) -> tuple[int, int, int]:
+        i = (y * self.w + x) * 3
+        return (self.px[i], self.px[i + 1], self.px[i + 2])
+
+    def rect(self, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
+        for y in range(max(y0, 0), min(y1, self.h)):
+            for x in range(max(x0, 0), min(x1, self.w)):
+                self.set(x, y, color)
+
+    def line(self, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int],
+             thick: int = 1, dash: int = 0) -> None:
+        dx, dy = abs(x1 - x0), -abs(y1 - y0)
+        sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
+        err, n = dx + dy, 0
+        while True:
+            if not dash or (n // dash) % 2 == 0:
+                self.rect(x0 - thick // 2, y0 - thick // 2, x0 - thick // 2 + thick,
+                          y0 - thick // 2 + thick, color)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+            n += 1
+
+    def text(self, x: int, y: int, text: str, color: tuple[int, int, int] = AXIS,
+             scale: int = 2, anchor: str = "l") -> None:
+        text = _clean(text)
+        width = len(text) * 6 * scale - scale
+        if anchor == "r":
+            x -= width
+        elif anchor == "c":
+            x -= width // 2
+        for ci, ch in enumerate(text):
+            for ry, row in enumerate(GLYPHS[ch]):
+                for rx, bit in enumerate(row):
+                    if bit == "#":
+                        self.rect(x + (ci * 6 + rx) * scale, y + ry * scale,
+                                  x + (ci * 6 + rx + 1) * scale, y + (ry + 1) * scale, color)
+
+    def png(self) -> bytes:
+        stride = self.w * 3
+        raw = b"".join(b"\x00" + bytes(self.px[y * stride:(y + 1) * stride]) for y in range(self.h))
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        return (b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def money_label(cents: float) -> str:
+    """Rótulo curto de eixo: R$ 950 | R$ 12,5 MIL | R$ 1,2 MI."""
+    r = cents / 100
+    if abs(r) >= 1_000_000:
+        return f"R$ {r / 1_000_000:.1f} MI".replace(".", ",").replace(",0 ", " ")
+    if abs(r) >= 1_000:
+        return f"R$ {r / 1_000:.1f} MIL".replace(".", ",").replace(",0 ", " ")
+    return f"R$ {r:.0f}"
+
+
+def _nice_top(value: float) -> float:
+    if value <= 0:
+        return 1.0
+    mag = 10 ** (len(str(int(value))) - 1)
+    for step in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10):
+        if value <= step * mag:
+            return step * mag
+    return 10 * mag
+
+
+def fan_chart(fan: list[tuple[int, float, float, float]], *, target: float | None = None,
+              compare: list[tuple[int, float]] | None = None, start: float = 0.0, title: str = "",
+              width: int = 720, height: int = 405) -> bytes:
+    """Leque otimista/mediana/pessimista (centavos, reais de hoje) por mês, partindo de `start`
+    (saldo de hoje); `compare` = outra mediana (cinza); `target` = linha da meta (vermelha)."""
+    c = Canvas(width, height)
+    left, right, top, bottom = 130, 56, 40, 52
+    pw, ph = width - left - right, height - top - bottom
+    xmax = max(m for m, *_ in fan)
+    ymax = _nice_top(max([f[3] for f in fan] + [target or 0] + [v for _, v in (compare or [])]))
+
+    def X(m: float) -> int:
+        return left + round(m / xmax * pw)
+
+    def Y(v: float) -> int:
+        return top + ph - round(max(v, 0) / ymax * ph)
+
+    for i in range(5):
+        v = ymax * i / 4
+        c.line(left, Y(v), left + pw, Y(v), GRID)
+        c.text(left - 8, Y(v) - 7, money_label(v), anchor="r")
+    years = xmax / 12
+    step = 1 if years <= 6 else 2 if years <= 12 else 5
+    for yr in range(0, int(years) + 1, step):
+        c.line(X(yr * 12), top + ph, X(yr * 12), top + ph + 5, AXIS)
+        c.text(X(yr * 12), top + ph + 10, f"{yr} ANOS" if yr else "HOJE", anchor="c")
+    pts = [(0, start, start, start)] + list(fan)
+    for x in range(X(pts[0][0]), X(pts[-1][0]) + 1):  # faixa p10..p90 coluna a coluna
+        m = (x - left) / pw * xmax
+        lo, hi = _interp(pts, m, 1), _interp(pts, m, 3)
+        c.line(x, Y(hi), x, Y(lo), BAND)
+    if compare:
+        for (m0, v0), (m1, v1) in zip(compare, compare[1:]):
+            c.line(X(m0), Y(v0), X(m1), Y(v1), ALT, thick=2)
+    for a, b in zip(pts, pts[1:]):
+        c.line(X(a[0]), Y(a[2]), X(b[0]), Y(b[2]), LINE, thick=3)
+    if target is not None:
+        c.line(left, Y(target), left + pw, Y(target), TARGET, thick=2, dash=8)
+    c.line(left, top, left, top + ph, AXIS)
+    c.line(left, top + ph, left + pw, top + ph, AXIS)
+    if title:
+        c.text(left, 12, title)
+    return c.png()
+
+
+def _interp(pts: list[tuple], m: float, idx: int) -> float:
+    for a, b in zip(pts, pts[1:]):
+        if a[0] <= m <= b[0]:
+            span = (b[0] - a[0]) or 1
+            return a[idx] + (b[idx] - a[idx]) * (m - a[0]) / span
+    return pts[-1][idx]
+
+
+def progress_chart(items: list[tuple[str, int, str]], width: int = 720) -> bytes:
+    """Barras de progresso: (nome, porcentagem 0-100, rótulo à direita). Uma linha por meta."""
+    row_h = 44
+    c = Canvas(width, 20 + row_h * max(len(items), 1))
+    for i, (name, pct, label) in enumerate(items):
+        y = 14 + i * row_h
+        c.text(12, y, name[:30])
+        c.rect(12, y + 18, width - 12, y + 32, BAR_BG)
+        c.rect(12, y + 18, 12 + round((width - 24) * max(min(pct, 100), 0) / 100), y + 32, BAR)
+        c.text(width - 12, y, label, anchor="r")
+    return c.png()

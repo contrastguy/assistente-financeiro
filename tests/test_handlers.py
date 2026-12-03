@@ -424,3 +424,55 @@ def test_cartoes_without_tails_explains(conn):
     add_item(conn)
     add_account(conn, name="Cartão", type="CREDIT", subtype="CREDIT_CARD")
     assert "Ainda não identifiquei" in run(conn, msg("/cartoes")).sent[0][1]
+
+
+class PhotoClient(FakeClient):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.photos, self.fail = [], fail
+
+    def send_photo(self, chat_id, png, caption=None):
+        if self.fail:
+            from fin.telegram.client import TelegramError
+            raise TelegramError("sendPhoto", 400, "bad")
+        self.photos.append((chat_id, png[:8]))
+        return 2
+
+
+def test_metas_sends_progress_chart_after_text(conn):
+    _e3_world(conn)
+    c = PhotoClient()
+    handle_update(conn, c, 7, msg("/metas"), date(2026, 12, 2), NOW)
+    assert "1. Viagem" in c.sent[0][1] and c.photos == [(7, b"\x89PNG\r\n\x1a\n")]
+
+
+def test_metas_chart_failure_is_ignored_and_no_goals_means_no_chart(conn):
+    _e3_world(conn)
+    c = PhotoClient(fail=True)
+    handle_update(conn, c, 7, msg("/metas"), date(2026, 12, 2), NOW)
+    assert "1. Viagem" in c.sent[0][1] and c.photos == []
+    empty = PhotoClient()
+    from fin.db import connect, migrate
+    handle_update(conn, empty, 7, msg("/saldo"), date(2026, 12, 2), NOW)
+    assert empty.photos == []
+
+
+def test_free_text_reply_chart_is_sent_after_the_message(conn):
+    from fin.chat import claude_cli as cc
+    _e3_world(conn)
+
+    class Ai:
+        def __init__(self):
+            self.n = 0
+
+        def ask(self, system, prompt, schema):
+            self.n += 1
+            calc = {"kind": "what_if", "mode": "aporte", "amount_cents": 50_000, "category": None,
+                    "from_product": None, "to_product": "tesouro_selic", "pct_cdi": None,
+                    "years": [5]} if self.n == 1 else None
+            return cc.AiResult({"reply": "ok", "proposal": None, "query": None, "calc": calc}, "ok")
+
+    c = PhotoClient()
+    c.send_chat_action = lambda chat, action: None
+    handle_update(conn, c, 7, msg("e se eu guardar 500?"), date(2026, 12, 2), NOW, ai=Ai())
+    assert c.sent and c.photos == [(7, b"\x89PNG\r\n\x1a\n")]

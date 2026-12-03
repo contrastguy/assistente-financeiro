@@ -231,6 +231,28 @@ def _no_commit() -> None:
     pass
 
 
+def _send_chart(client, chat_id: int, png: bytes | None) -> None:
+    """Gráfico opcional depois do texto; qualquer falha é ignorada (o texto já é a resposta)."""
+    send = getattr(client, "send_photo", None)
+    if png is None or send is None:
+        return
+    try:
+        send(chat_id, png)
+    except TelegramError as err:
+        log.warning("envio do gráfico falhou (status=%s)", err.status)
+
+
+def _goals_chart(conn: sqlite3.Connection, today: date) -> bytes | None:
+    from fin import charts
+    goals = G.list_goals(conn)
+    if not goals:
+        return None
+    prog = G.progress(conn, today)
+    return charts.progress_chart([
+        (g.name, prog[g.id].pct, f"{format_brl(prog[g.id].saved_cents)} DE {format_brl(g.target_cents)}")
+        for g in goals])
+
+
 def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, today: date,
                now_utc: datetime, commit: Callable[[], None]) -> None:
     """Pergunta livre: `typing`, serviço de conversa e, se há proposta, botões Salvar/Cancelar."""
@@ -250,6 +272,7 @@ def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, to
     if reply.proposal_id is not None and message_id is not None:
         proposals.set_message_id(conn, reply.proposal_id, message_id)
         commit()
+    _send_chart(client, chat_id, reply.chart)
 
 
 def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
@@ -269,6 +292,10 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if not text or not text.strip():
             return
         text = text.strip()
+        if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/metas":
+            client.send_message(chat_id, _metas(conn, today))
+            _send_chart(client, chat_id, _goals_chart(conn, today))
+            return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/vigias":
             body, buttons = _vigias(conn, today)
             client.send_message(chat_id, body, buttons)

@@ -47,18 +47,19 @@ def product_spec(snap: Snapshot, key: str, pct: float | None = None) -> tuple[Pr
     raise ValueError("produto desconhecido")
 
 
-def run(snap: Snapshot, a: Plan, b: Plan, years: tuple[int, ...] = DEFAULT_YEARS) -> list[Row]:
+def run(snap: Snapshot, a: Plan, b: Plan, years: tuple[int, ...] = DEFAULT_YEARS,
+        cache: dict | None = None) -> list[Row]:
     years = tuple(sorted(set(years)))
     if not years or years[0] < 1 or years[-1] * 12 > MAX_MONTHS:
         raise ValueError("horizonte de 1 a 30 anos")
     top = years[-1] * 12
     scn = scenarios.build(snap, top)
-    cache: dict[ProductSpec, Paths] = {}
+    cache = {} if cache is None else cache
 
     def paths(spec: ProductSpec) -> Paths:
-        if spec not in cache:
-            cache[spec] = Paths(scn, spec, top)
-        return cache[spec]
+        if (spec, top) not in cache:
+            cache[(spec, top)] = Paths(scn, spec, top)
+        return cache[(spec, top)]
 
     rows = []
     for y in years:
@@ -66,6 +67,23 @@ def run(snap: Snapshot, a: Plan, b: Plan, years: tuple[int, ...] = DEFAULT_YEARS
         pb = paths(b.spec).percentiles(b.principal_cents, b.monthly_cents, y * 12)
         rows.append(Row(y, tuple(round(v) for v in pa), tuple(round(v) for v in pb)))
     return rows
+
+
+def chart(snap: Snapshot, a: Plan, b: Plan, years: tuple[int, ...], title: str,
+          cache: dict | None = None) -> bytes:
+    """Leque do plano "e se" (faixa otimista/pessimista e mediana) e a mediana de "como está"."""
+    from fin import charts
+
+    top = max(years) * 12
+    cache = {} if cache is None else cache
+    scn = scenarios.build(snap, top)
+    for plan in (a, b):
+        if (plan.spec, top) not in cache:
+            cache[(plan.spec, top)] = Paths(scn, plan.spec, top)
+    fan_b = cache[(b.spec, top)].fan(b.principal_cents, b.monthly_cents)
+    fan_a = cache[(a.spec, top)].fan(a.principal_cents, a.monthly_cents)
+    return charts.fan_chart(fan_b, compare=[(0, float(a.principal_cents))] + [(m, mid) for m, _, mid, _ in fan_a],
+                            start=float(b.principal_cents), title=title)
 
 
 def render(snap: Snapshot, title: str, a: Plan, b: Plan, rows: list[Row],

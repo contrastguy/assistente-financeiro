@@ -137,3 +137,20 @@ def test_unsupported_percentages_helper():
     assert cx.unsupported_percentages("13,7% e 17,5 % e 22%", allowed) == ["22%"]
     assert cx.unsupported_percentages("sem números", allowed) == []
     assert cx.unsupported_percentages("22% e 22%", "") == ["22%"]
+
+
+WHAT_IF = {"kind": "what_if", "mode": "aporte", "amount_cents": 50_000, "category": None,
+           "from_product": None, "to_product": "tesouro_selic", "pct_cdi": None, "years": [5]}
+
+
+def test_what_if_reply_carries_a_png_chart(db):
+    r = svc.answer(db, FakeAi(out(calc=WHAT_IF), out("Dá uns R$ 30 mil.")), "e se eu guardar 500?",
+                   TODAY, NOW)
+    assert r.chart is not None and r.chart[:8] == b"\x89PNG\r\n\x1a\n"
+    assert r.text.startswith("Dá uns R$ 30 mil.")
+
+
+def test_compare_has_no_chart_and_failed_ai_keeps_chart_with_numbers(db):
+    assert svc.answer(db, FakeAi(out(calc=COMPARE), out("ok")), "a", TODAY, NOW).chart is None
+    r = svc.answer(db, FakeAi(out(calc=WHAT_IF), cc.AiTimeout("x")), "b", TODAY, NOW)
+    assert r.chart is not None and "Em 5 anos" in r.text

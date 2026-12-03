@@ -34,12 +34,14 @@ class TelegramClient:
     def __repr__(self) -> str:
         return "TelegramClient(token='***')"
 
-    def _call(self, method: str, payload: dict[str, Any], timeout: float = 30) -> Any:
+    def _call(self, method: str, payload: dict[str, Any], timeout: float = 30,
+              files: dict[str, Any] | None = None) -> Any:
         url = f"{BASE_URL}/bot{self._token}/{method}"
         resp = None
         failed = False
         try:
-            resp = self._http.post(url, json=payload, timeout=timeout)
+            resp = (self._http.post(url, data=payload, files=files, timeout=timeout) if files
+                    else self._http.post(url, json=payload, timeout=timeout))
         except httpx.HTTPError:
             failed = True
         # raise fora do except: a exceção do httpx (com a URL/token) não fica em __context__
@@ -84,6 +86,14 @@ class TelegramClient:
                 ]
             }
         return self._call("sendMessage", payload)["message_id"]
+
+    def send_photo(self, chat_id: int, png: bytes, caption: str | None = None) -> int:
+        """Envia um PNG (multipart). Texto puro na legenda."""
+        payload: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            payload["caption"] = caption[:1000]
+        return self._call("sendPhoto", payload, timeout=60,
+                          files={"photo": ("grafico.png", png, "image/png")})["message_id"]
 
     def answer_callback(self, callback_id: str, text: str) -> None:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})

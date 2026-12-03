@@ -49,6 +49,7 @@ class CalcError:
 class CalcResult:
     body: str          # o que a IA lê (números calculados)
     premises: str      # o que o código anexa à resposta ("" se não há)
+    chart: bytes | None = None   # PNG opcional ("e se"); a resposta já é completa sem ele
 
 
 def _money(v: object) -> bool:
@@ -201,5 +202,11 @@ def _run_what_if(conn, snap, p: dict, today: date) -> CalcResult:
         none_spec, _ = whatif.product_spec(snap, "poupanca")
         a = whatif.Plan("não investir esse valor", 0, 0, none_spec)
         b = whatif.Plan(to_label, 0, monthly, to_spec)
-    rows = whatif.run(snap, a, b, years)
-    return CalcResult(*split_premises(whatif.render(snap, title, a, b, rows, notes)))
+    cache: dict = {}
+    rows = whatif.run(snap, a, b, years, cache)
+    body, premises = split_premises(whatif.render(snap, title, a, b, rows, notes))
+    try:
+        png = whatif.chart(snap, a, b, years, "E SE " + title.upper()[:44], cache)
+    except Exception:  # noqa: BLE001 - o gráfico é opcional: a resposta em texto já está completa
+        png = None
+    return CalcResult(body, premises, png)
