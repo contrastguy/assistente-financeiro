@@ -11,11 +11,12 @@ Http = Callable[[str], bytes]
 SGS_SERIES = {
     "cdi_aa": 4389,       # CDI anualizado base 252 (% a.a.)
     "cdi_dia": 12,        # CDI diário (% a.d.)
+    "selic_dia": 11,      # Selic over diária (% a.d.)
     "selic_meta": 432,    # meta Selic definida pelo Copom (% a.a.)
     "ipca_mensal": 433,   # IPCA variação mensal (%)
     "tr": 226,            # TR (% no período, com data fim)
 }
-SGS_DAYS = {"cdi_aa": 400, "cdi_dia": 400, "selic_meta": 400, "ipca_mensal": 800, "tr": 400}
+SGS_DAYS = {"cdi_aa": 400, "cdi_dia": 400, "selic_dia": 400, "selic_meta": 400, "ipca_mensal": 800, "tr": 400}
 FOCUS_BASE = ("https://olinda.bcb.gov.br/olinda/servico/Expectativas/versao/v1/odata/"
               "ExpectativasMercadoAnuais")
 FOCUS_INDICATORS = ("IPCA", "Selic")
