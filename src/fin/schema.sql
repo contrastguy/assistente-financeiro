@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS budget_overrides (
 
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule')),
+    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule')),
     payload_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),
@@ -204,3 +204,15 @@ CREATE TABLE IF NOT EXISTS ai_calls (
     cost_usd REAL,
     error TEXT
 ) STRICT;
+
+-- E2: vigias criados pelo usuário no chat ("me avise se delivery passar de R$ 300 no mês")
+CREATE TABLE IF NOT EXISTS watch_rules (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('category','merchant')),
+    target TEXT NOT NULL,
+    limit_cents INT NOT NULL CHECK (limit_cents > 0),
+    period TEXT NOT NULL CHECK (period IN ('month','week')),
+    created_at TEXT NOT NULL,
+    UNIQUE (kind, target, period)
+) STRICT;
+
