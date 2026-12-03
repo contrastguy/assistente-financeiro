@@ -48,12 +48,32 @@ def item_accounts_label(conn: sqlite3.Connection, item_id: str) -> str:
     return row[0] if row else item_id
 
 
+_NEEDS_USER = "Coleta não executada."  # sufixo da mensagem de reautenticação (sync.py)
+
+
+def _unconfirmed_transient_failure(conn, item_id: str) -> bool:
+    """True se o ERRO do item é uma 1ª falha passageira de coleta (rede, API fora do ar).
+
+    Só a falha de coleta (sync_runs.ok = 0) que NÃO pede ação do usuário é "passageira": o
+    alerta urgente espera a 2ª falha seguida. Sem histórico de sync_runs, ou com ERRO
+    informado pela própria Pluggy (última coleta ok), vale o estado atual: avisa.
+    """
+    runs = conn.execute(
+        "SELECT ok, message FROM sync_runs WHERE item_id = ? ORDER BY id DESC LIMIT 2",
+        (item_id,)).fetchall()
+    if not runs or runs[0]["ok"] or runs[0]["message"].endswith(_NEEDS_USER):
+        return False
+    return len(runs) < 2 or bool(runs[1]["ok"])
+
+
 def rule_connection(conn, today: date, cfg: VigiaConfig, since: date | None) -> list[Candidate]:
     out: list[Candidate] = []
     items = conn.execute(
         "SELECT id, health_level, health_message FROM items WHERE active = 1"
         " AND health_level IN ('ERRO', 'AVISO') ORDER BY id").fetchall()
     for r in items:
+        if r["health_level"] == "ERRO" and _unconfirmed_transient_failure(conn, r["id"]):
+            continue
         text = (f"⚠️ Conexão com o banco ({item_accounts_label(conn, r['id'])}):"
                 f" {r['health_message']}")
         if r["health_level"] == "ERRO":

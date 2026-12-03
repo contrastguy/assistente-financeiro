@@ -308,3 +308,47 @@ def test_recurrence_needs_single_charge_in_both_months(conn):
     add_tx(conn, acc, "2026-10-05", SPOT, -2190)  # set/out: uma em cada mês
     (r,) = rules.recurrences(conn, TODAY, CFG)
     assert r["first_pair"] == ("2026-09", "2026-10") and r["monthly_cents"] == 2190
+
+
+# --- E2 Task 0b: alerta urgente de conexão só depois de 2 falhas seguidas ---
+
+def _run(conn, item_id, ok, message="x", n=[0]):
+    n[0] += 1
+    conn.execute(
+        "INSERT INTO sync_runs(item_id, started_at, finished_at, ok, message) VALUES (?,?,?,?,?)",
+        (item_id, f"2026-11-{n[0]:02d}T10:00:00+00:00", f"2026-11-{n[0]:02d}T10:00:01+00:00",
+         ok, message))
+
+
+def test_connection_first_transient_failure_waits(conn):
+    add_item(conn, level="ERRO", message="Inter: sem resposta path=/auth")
+    _run(conn, "it1", 1)
+    _run(conn, "it1", 0, "Inter: sem resposta path=/auth")
+    assert rules.rule_connection(conn, TODAY, CFG, None) == []
+
+
+def test_connection_second_consecutive_failure_alerts(conn):
+    add_item(conn, level="ERRO", message="Inter: sem resposta path=/auth")
+    _run(conn, "it1", 0, "Inter: sem resposta path=/auth")
+    _run(conn, "it1", 0, "Inter: sem resposta path=/auth")
+    (c,) = rules.rule_connection(conn, TODAY, CFG, None)
+    assert c.urgency == "urgent"
+
+
+def test_connection_reauth_failure_alerts_at_once(conn):
+    add_item(conn, level="ERRO", message="consentimento vencido")
+    _run(conn, "it1", 1)
+    _run(conn, "it1", 0, "Inter: consentimento vencido. Coleta não executada.")
+    assert len(rules.rule_connection(conn, TODAY, CFG, None)) == 1
+
+
+def test_connection_error_reported_by_pluggy_alerts_at_once(conn):
+    add_item(conn, level="ERRO", message="status LOGIN_ERROR")
+    _run(conn, "it1", 1)  # a coleta rodou; o ERRO veio da própria saúde do item
+    assert len(rules.rule_connection(conn, TODAY, CFG, None)) == 1
+
+
+def test_connection_first_ever_run_failing_waits(conn):
+    add_item(conn, level="ERRO", message="sem resposta")
+    _run(conn, "it1", 0, "sem resposta")
+    assert rules.rule_connection(conn, TODAY, CFG, None) == []
