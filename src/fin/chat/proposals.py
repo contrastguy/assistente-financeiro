@@ -12,6 +12,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from fin import queries
 from fin.categories import add_rule
@@ -19,6 +20,7 @@ from fin.chat.mask import clean_description
 from fin.fmt import format_brl
 from fin.normalize import fold
 from fin.organizer import budget as bud
+from fin.organizer import goals as goals_mod
 from fin.organizer import watch
 
 TTL = timedelta(hours=24)
@@ -32,7 +34,14 @@ _FIELDS = {
     "add_watch_rule": {"target_kind", "target", "limit_cents", "period"},
     "set_account_share": {"account", "weight_pct"},
     "set_card_share": {"account", "card", "weight_pct"},
+    "set_goal": {"name", "target_cents", "deadline", "monthly_cents", "priority", "accounts"},
+    "remove_goal": {"name"},
 }
+_TZ = ZoneInfo("America/Sao_Paulo")
+MIN_GOAL_CENTS, MAX_GOAL_CENTS = 1_000, 1_000_000_000      # R$ 10,00 a R$ 10.000.000,00
+MAX_GOAL_MONTHLY_CENTS = 10_000_000                         # R$ 100.000,00 por mês
+MAX_GOAL_YEARS = 50
+_DEADLINE_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 MIN_WATCH_CENTS = 1_000  # R$ 10,00
 
 
@@ -57,8 +66,9 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | ProposalError:
-    """Valida o dict cru da IA. Nunca levanta com entrada hostil."""
+def parse_proposal(conn: sqlite3.Connection, raw: object,
+                   today: date | None = None) -> ValidProposal | ProposalError:
+    """Valida o dict cru da IA. Nunca levanta com entrada hostil. `today` só pesa no prazo das metas."""
     if not isinstance(raw, dict):
         return ProposalError("formato inválido")
     kind = raw.get("kind")
@@ -86,6 +96,13 @@ def parse_proposal(conn: sqlite3.Connection, raw: object) -> ValidProposal | Pro
         return _parse_share(conn, raw)
     if kind == "set_card_share":
         return _parse_card_share(conn, raw)
+    if kind == "set_goal":
+        return _parse_goal(conn, raw, today or datetime.now(_TZ).date())
+    if kind == "remove_goal":
+        goal = goals_mod.find(conn, raw["name"]) if isinstance(raw["name"], str) else None
+        if goal is None:
+            return ProposalError("meta desconhecida")
+        return ValidProposal(kind, {"name": goal.name})
     pattern, category = raw["pattern"], raw["category"]
     if not isinstance(pattern, str):
         return ProposalError("texto da regra inválido")
@@ -201,6 +218,100 @@ def _card_share_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
             f" {mine(current)}, passa a contar {mine(new)}. A fatura continua aparecendo inteira.")
 
 
+def _one_line(text: object, lo: int, hi: int) -> str | None:
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not lo <= len(text) <= hi or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    return text
+
+
+def _parse_goal(conn: sqlite3.Connection, raw: dict, today: date) -> ValidProposal | ProposalError:
+    name = _one_line(raw["name"], 2, 40)
+    if name is None:
+        return ProposalError("nome da meta deve ter de 2 a 40 caracteres, numa linha só")
+    target = raw["target_cents"]
+    if type(target) is not int or not MIN_GOAL_CENTS <= target <= MAX_GOAL_CENTS:
+        return ProposalError("valor da meta inválido (de R$ 10,00 a R$ 10.000.000,00)")
+    deadline = raw["deadline"]
+    if deadline is not None:
+        if not isinstance(deadline, str) or not _DEADLINE_RE.fullmatch(deadline):
+            return ProposalError("prazo deve ser AAAA-MM ou vazio")
+        months = goals_mod.deadline_months(deadline, today)
+        if not 1 <= months <= MAX_GOAL_YEARS * 12:
+            return ProposalError("prazo deve estar entre o próximo mês e 50 anos")
+    monthly = raw["monthly_cents"]
+    if monthly is not None and (type(monthly) is not int
+                                or not 0 <= monthly <= MAX_GOAL_MONTHLY_CENTS):
+        return ProposalError("aporte mensal inválido (até R$ 100.000,00)")
+    priority = raw["priority"]
+    if type(priority) is not int or not 1 <= priority <= goals_mod.MAX_GOALS:
+        return ProposalError(f"prioridade deve ser de 1 a {goals_mod.MAX_GOALS}")
+    names = raw["accounts"]
+    if not isinstance(names, list) or not 1 <= len(names) <= 5:
+        return ProposalError("informe de 1 a 5 contas")
+    eligible = goals_mod.eligible_accounts(conn)
+    ids: list[int] = []
+    for n in names:
+        account_id, label = resolve_account(conn, n)
+        if account_id is None:
+            return ProposalError(label)
+        if account_id not in eligible:
+            return ProposalError(f"{label} não pode alimentar metas (só corrente e poupança suas)")
+        if account_id not in ids:
+            ids.append(account_id)
+    current = goals_mod.find(conn, name)
+    others = [g for g in goals_mod.list_goals(conn) if current is None or g.id != current.id]
+    if current is None and len(others) >= goals_mod.MAX_GOALS:
+        return ProposalError(f"já existem {goals_mod.MAX_GOALS} metas (remova alguma em /metas)")
+    clash = next((g for g in others if g.priority == priority), None)
+    if clash is not None:
+        return ProposalError(f"a prioridade {priority} já é da meta '{clash.name}'; escolha outra")
+    labels = queries.account_labels(conn)
+    return ValidProposal("set_goal", {
+        "name": name, "target_cents": target, "deadline": deadline, "monthly_cents": monthly,
+        "priority": priority, "accounts": [labels[i] for i in ids]})
+
+
+def _goal_from_payload(conn: sqlite3.Connection, pl: dict) -> goals_mod.Goal:
+    ids = tuple(resolve_account(conn, a)[0] for a in pl["accounts"])
+    current = goals_mod.find(conn, pl["name"])
+    return goals_mod.Goal(current.id if current else 0, pl["name"], pl["target_cents"],
+                          pl["deadline"], pl["monthly_cents"], pl["priority"], ids)
+
+
+def _goal_summary(conn: sqlite3.Connection, pl: dict, today: date) -> str:
+    from fin.calc import goalproj
+    from fin.calc.scenarios import MissingMarketData
+    from fin.market import store
+
+    goal = _goal_from_payload(conn, pl)
+    exists = goals_mod.find(conn, pl["name"]) is not None
+    others = [g for g in goals_mod.list_goals(conn) if g.id != goal.id]
+    prog = goals_mod.progress(conn, today, others + [goal])[goal.id]
+    parts = [f"Meta {'atualiza' if exists else 'nova'} '{pl['name']}': {format_brl(pl['target_cents'])}"]
+    if pl["deadline"]:
+        parts[0] += f" até {pl['deadline'][5:]}/{pl['deadline'][:4]}"
+    if pl["monthly_cents"] is not None:
+        parts[0] += f", aporte planejado {format_brl(pl['monthly_cents'])}/mês"
+    parts[0] += f", prioridade {pl['priority']}, contas: {', '.join(pl['accounts'])}."
+    parts.append(f"Hoje essas contas dão {format_brl(prog.saved_cents)} para ela ({prog.pct}%),"
+                 " já descontadas as faturas em aberto e as metas de prioridade maior.")
+    try:
+        proj = goalproj.project(conn, store.load_snapshot(conn, today), goal, prog.saved_cents,
+                                prog.pct, today)
+        base = proj.results[0]
+        if base.required is not None and prog.saved_cents < pl["target_cents"]:
+            parts.append(f"Para chegar no prazo, com o rendimento observado das contas, o aporte"
+                         f" base é {format_brl(base.required[1])}/mês em reais de hoje"
+                         f" (de {format_brl(base.required[0])} a {format_brl(base.required[2])}"
+                         " entre o cenário otimista e o pessimista).")
+    except MissingMarketData:
+        parts.append("(Sem dados de mercado no cache para projetar o aporte agora.)")
+    return " ".join(parts)
+
+
 def _parse_watch(conn: sqlite3.Connection, raw: dict) -> ValidProposal | ProposalError:
     kind, target, limit, period = (raw["target_kind"], raw["target"], raw["limit_cents"],
                                    raw["period"])
@@ -255,6 +366,13 @@ def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> s
         return _share_summary(conn, pl, today)
     if p.kind == "set_card_share":
         return _card_share_summary(conn, pl, today)
+    if p.kind == "set_goal":
+        return _goal_summary(conn, pl, today)
+    if p.kind == "remove_goal":
+        goal = goals_mod.find(conn, pl["name"])
+        saved = goals_mod.progress(conn, today)[goal.id].saved_cents
+        return (f"Remover a meta '{goal.name}' (alvo {format_brl(goal.target_cents)}, hoje"
+                f" {format_brl(saved)}). Não mexe em dinheiro nem em transações.")
     if p.kind == "add_watch_rule":
         rule = watch.WatchRule(0, pl["target_kind"], pl["target"], pl["limit_cents"], pl["period"])
         spent = watch.spent_cents(conn, rule, today)
@@ -337,6 +455,8 @@ def _target_key(kind: str, payload: dict) -> str:
         return fold(payload["account"])
     if kind == "set_card_share":
         return f"{fold(payload['account'])}:{payload['card']}"
+    if kind in ("set_goal", "remove_goal"):
+        return fold(payload["name"])
     return payload["category"]
 
 
@@ -378,7 +498,8 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
         if cur["status"] == "expired":
             return ApplyResult("expired", "Essa proposta expirou — peça de novo.")
         return ApplyResult("already_decided", "Essa proposta já foi decidida.")
-    again = parse_proposal(conn, {"kind": row["kind"], **json.loads(row["payload_json"])})
+    again = parse_proposal(conn, {"kind": row["kind"], **json.loads(row["payload_json"])},
+                           now_utc.astimezone(_TZ).date())
     if isinstance(again, ProposalError):  # o banco mudou desde a proposta
         conn.execute("UPDATE proposals SET status='cancelled' WHERE id=?", (proposal_id,))
         return ApplyResult("invalid", f"Não deu para salvar: {again.reason}.")
@@ -403,6 +524,14 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
                 (account_id, pl["weight_pct"], _iso(now_utc)))
             msg = (f"Salvo: {label} agora não é sua (fora dos gastos)." if pl["weight_pct"] == 0
                    else f"Salvo: {label} compartilhada, {pl['weight_pct']}% é seu.")
+    elif again.kind == "set_goal":
+        ids = [resolve_account(conn, a)[0] for a in pl["accounts"]]
+        goals_mod.upsert(conn, pl["name"], pl["target_cents"], pl["deadline"], pl["monthly_cents"],
+                         pl["priority"], ids, now_utc)
+        msg = f"Salvo: meta '{pl['name']}' de {format_brl(pl['target_cents'])}. Veja em /metas."
+    elif again.kind == "remove_goal":
+        goals_mod.remove(conn, goals_mod.find(conn, pl["name"]).id)
+        msg = f"Salvo: meta '{pl['name']}' removida."
     elif again.kind == "set_card_share":
         account_id, label = resolve_account(conn, pl["account"])
         alias = _card_alias(conn, account_id, pl["card"])

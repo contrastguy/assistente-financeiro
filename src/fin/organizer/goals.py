@@ -107,10 +107,12 @@ class Progress:
     pct: int
 
 
-def progress(conn: sqlite3.Connection, today: date) -> dict[int, Progress]:
+def progress(conn: sqlite3.Connection, today: date,
+             goals: list[Goal] | None = None) -> dict[int, Progress]:
+    """Progresso de cada meta (`goals` permite simular uma lista alternativa, ex.: com a nova)."""
     remaining = available_balances(conn, today)
     out: dict[int, Progress] = {}
-    for g in list_goals(conn):
+    for g in sorted(list_goals(conn) if goals is None else goals, key=lambda x: (x.priority, x.id)):
         got = 0
         for acc in g.account_ids:
             take = min(remaining.get(acc, 0), g.target_cents - got)
