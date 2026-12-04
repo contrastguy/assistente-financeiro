@@ -154,6 +154,21 @@ _CARD_TAIL_RE = re.compile(r"(?:final\s*)?(\d{2,8})")
 _CARD_ALIAS_RE = re.compile(r"cartao\s*(\d{1,2})")
 
 
+def _account_by_tail(conn: sqlite3.Connection, card: object) -> tuple[int, str] | ProposalError:
+    """Conta de cartão que tem o final citado (sem informar a conta). Ambíguo ou ausente = erro."""
+    m = _CARD_TAIL_RE.fullmatch(fold(card.strip())) if isinstance(card, str) else None
+    if m is None:
+        return ProposalError("sem a conta, informe o final do cartão (só dígitos)")
+    labels = queries.account_labels(conn)
+    hits = [i for i in labels if m.group(1) in queries.card_tails(conn, i)]
+    if not hits:
+        return ProposalError("não achei um cartão com esse final")
+    if len(hits) > 1:
+        return ProposalError("esse final aparece em mais de uma conta; diga qual é a conta ("
+                             + "; ".join(labels[i] for i in hits) + ")")
+    return hits[0], labels[hits[0]]
+
+
 def _card_current(conn: sqlite3.Connection, account_id: int, tail: str) -> int:
     return queries.card_weights(conn).get(
         (account_id, tail), queries.account_weights(conn).get(account_id, 100))
@@ -163,9 +178,15 @@ def _parse_card_share(conn: sqlite3.Connection, raw: dict) -> ValidProposal | Pr
     pct, card = raw["weight_pct"], raw["card"]
     if type(pct) is not int or not 0 <= pct <= 100:
         return ProposalError("percentual inválido (0 a 100)")
-    account_id, label = resolve_account(conn, raw["account"])
-    if account_id is None:
-        return ProposalError(label)
+    if raw["account"] is None:  # só com o final digitado pelo usuário: o código acha a conta
+        found = _account_by_tail(conn, card)
+        if isinstance(found, ProposalError):
+            return found
+        account_id, label = found
+    else:
+        account_id, label = resolve_account(conn, raw["account"])
+        if account_id is None:
+            return ProposalError(label)
     kind = conn.execute("SELECT type FROM accounts WHERE id = ?", (account_id,)).fetchone()[0]
     if kind != "CREDIT":
         return ProposalError(f"{label} não é um cartão")

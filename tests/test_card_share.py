@@ -124,3 +124,25 @@ def test_vigia_ignores_not_mine_card_transactions(db):
     db.execute("INSERT INTO card_weights VALUES (?, '1234', 0, 'x')", (acc_id(db),))
     rows = rules._spending_rows(db, "1=1")
     assert {r["description"] for r in rows} == {"SUPERMERCADO X", "SEM FINAL"}
+
+
+def test_parse_finds_account_by_tail_when_account_is_null(db):
+    p = pr.parse_proposal(db, share("final 1234", 0, None))
+    assert isinstance(p, pr.ValidProposal), p
+    assert p.payload == {"account": "Cartão Banco", "card": "1234", "weight_pct": 0}
+
+
+@pytest.mark.parametrize("card", ["cartão 2", "9999", "", "abc", 1234, None])
+def test_null_account_needs_a_known_tail(db, card):
+    assert isinstance(pr.parse_proposal(db, share(card, 0, None)), pr.ProposalError)
+
+
+def test_null_account_with_tail_in_two_accounts_is_ambiguous(db):
+    other = add_account(db, name="Outro Cartão", type="CREDIT", subtype="CREDIT_CARD")
+    t = add_tx(db, other, "2026-11-05", "LOJA Z", -1000, category="Mercado")
+    tail(db, t, "1234")
+    err = pr.parse_proposal(db, share("1234", 0, None))
+    assert isinstance(err, pr.ProposalError)
+    assert "Cartão Banco" in str(err) and "Outro Cartão" in str(err)
+    ok = pr.parse_proposal(db, share("1234", 0, "Outro Cartão"))
+    assert isinstance(ok, pr.ValidProposal)
