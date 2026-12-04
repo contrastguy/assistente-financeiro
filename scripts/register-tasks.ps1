@@ -33,9 +33,19 @@ $shell = Get-Command pwsh -ErrorAction SilentlyContinue
 if (-not $shell) { $shell = Get-Command powershell.exe -ErrorAction SilentlyContinue }
 if (-not $shell) { throw 'Nem pwsh nem powershell.exe encontrados.' }
 
-$action = New-ScheduledTaskAction -Execute $shell.Source `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`"" `
-    -WorkingDirectory $root
+# Sem janela: no Windows 11 o terminal padrao e o Windows Terminal, e a tarefa abria uma janela
+# visivel; fechar essa janela mata o processo (0xC000013A, quedas do bot em 02/12 e 04/12).
+# conhost --headless (binario do Windows, assinado) hospeda o console sem janela nenhuma.
+# Efeito colateral: o "Ultimo resultado" da tarefa mostra o codigo do conhost, nao o do script;
+# o resultado real fica no log em data\logs.
+$conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
+function New-HeadlessAction([string]$script) {
+    New-ScheduledTaskAction -Execute $conhost `
+        -Argument "--headless `"$($shell.Source)`" -NoProfile -ExecutionPolicy Bypass -File `"$script`"" `
+        -WorkingDirectory $root
+}
+
+$action = New-HeadlessAction $wrapper
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
 $triggers = @(
@@ -56,9 +66,7 @@ Write-Host "Logs: $(Join-Path $root 'data\logs')"
 
 # fin-bot: laco de long polling; sobe no logon, sem limite de tempo. O run-bot.ps1 ja reinicia
 # o bot quando ele cai; o RestartCount abaixo e a segunda camada (se o proprio wrapper morrer).
-$botAction = New-ScheduledTaskAction -Execute $shell.Source `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$botWrapper`"" `
-    -WorkingDirectory $root
+$botAction = New-HeadlessAction $botWrapper
 $botTrigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $botSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
