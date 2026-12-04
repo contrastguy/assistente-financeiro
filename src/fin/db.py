@@ -47,7 +47,7 @@ def _finish_proposals(conn: sqlite3.Connection) -> None:
         return
     conn.execute(f"INSERT OR IGNORE INTO proposals({_PROPOSAL_COLS})"
                  f" SELECT {_PROPOSAL_COLS} FROM proposals_old")
-    conn.execute("DROP TABLE proposals_old")
+    conn.execute("DROP TABLE IF EXISTS proposals_old")
     conn.commit()
 
 

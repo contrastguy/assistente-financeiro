@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS card_weights (
 
 -- Precedência das regras de categoria: vence a regra MAIS ESPECÍFICA (texto mais longo, comparado
 -- com fold); em empate, a MAIS RECENTE (uma correção nova substitui a antiga).
+-- Troca atômica: outro processo (sync, bot, vigia) não pode ver a view ausente nem criá-la em dobro.
+BEGIN IMMEDIATE;
 DROP VIEW IF EXISTS v_transactions;
 CREATE VIEW v_transactions AS
 SELECT
@@ -153,6 +155,7 @@ LEFT JOIN account_weights w ON w.account_id = t.account_id
 LEFT JOIN transaction_cards tc ON tc.transaction_id = t.id
 LEFT JOIN card_weights cw ON cw.account_id = t.account_id AND cw.card_tail = tc.card_tail
 WHERE t.duplicate_of IS NULL;
+COMMIT;
 
 -- E1: estado do bot/vigia, fila de saída e alertas
 CREATE TABLE IF NOT EXISTS app_state (
