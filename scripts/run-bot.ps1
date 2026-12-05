@@ -4,6 +4,12 @@
 # Log diario em data\logs\bot-AAAA-MM-DD.log: o nome e resolvido a cada linha, entao o log vira
 # o dia mesmo com o bot rodando direto.
 # Nao recebe nem grava segredos; o .env e lido pelo proprio fin em tempo de execucao.
+#
+# Uma unica instancia: o proprio `fin bot` segura data\bot.lock e sai com codigo 3 se ja houver
+# outra viva. Aqui, codigo 3 = esperar a anterior morrer (ex.: ela esta sendo parada) e tentar de
+# novo; depois de ~1 min desiste sem alarde (a outra continua sendo o bot).
+# Stop-ScheduledTask mata so o conhost; o vigia abaixo encerra esta arvore quando o conhost some.
+# Para parar/reiniciar com seguranca: scripts\restart-bot.ps1.
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 # Decodifica a saida do fin (UTF-8) corretamente ao capturar o pipe.
@@ -11,10 +17,14 @@ $env:PYTHONUTF8 = '1'
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+. (Join-Path $PSScriptRoot 'lib-procs.ps1')
 
 $logDir = Join-Path $root 'data\logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $restartSeconds = 30
+$busyWaitSeconds = if ($env:FIN_BUSY_WAIT_SECONDS) { [int]$env:FIN_BUSY_WAIT_SECONDS } else { 5 }
+$busyMaxTries = if ($env:FIN_BUSY_MAX_TRIES) { [int]$env:FIN_BUSY_MAX_TRIES } else { 12 }
+$watchSeconds = if ($env:FIN_WATCHDOG_SECONDS) { [int]$env:FIN_WATCHDOG_SECONDS } else { 5 }
 
 function Get-LogPath {
     Join-Path $logDir ("bot-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
@@ -47,12 +57,25 @@ if (-not $uv) {
 
 # Daqui em diante nada derruba o supervisor: erros nativos e de log nao viram excecao.
 $ErrorActionPreference = 'Continue'
+$watchdog = Start-ParentWatchdog -LogFile (Get-LogPath) -IntervalSeconds $watchSeconds
+$busy = 0
 while ($true) {
     Remove-OldLogs
     Write-Log ("[{0}] fin bot iniciado" -f (Get-Date -Format 's'))
     # Redireciona stdout+stderr do processo filho para o log do dia.
     & $uv run python -m fin bot 2>&1 | ForEach-Object { Write-Log ([string]$_) }
     $code = $LASTEXITCODE
+    if ($code -eq 3) {
+        $busy++
+        Write-Log ("[{0}] ja existe outro bot em execucao (trava data\bot.lock); tentativa {1} de {2}" -f (Get-Date -Format 's'), $busy, $busyMaxTries)
+        if ($busy -ge $busyMaxTries) {
+            Write-Log ("[{0}] desisto: o outro bot continua vivo; nada a fazer aqui" -f (Get-Date -Format 's'))
+            exit 0
+        }
+        Start-Sleep -Seconds $busyWaitSeconds
+        continue
+    }
+    $busy = 0
     Write-Log ("[{0}] fin bot terminou com codigo {1}; reinicio em {2} s" -f (Get-Date -Format 's'), $code, $restartSeconds)
     Start-Sleep -Seconds $restartSeconds
 }
