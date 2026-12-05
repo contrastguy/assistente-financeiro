@@ -308,6 +308,58 @@ def ask(
                    f"{c['output_tokens']}, {cost}]", err=True)
 
 
+@app.command()
+def fechamento(
+    mes: Annotated[str | None, typer.Argument(help="Mês AAAA-MM (padrão: o mês passado).")] = None,
+    sem_ia: Annotated[bool, typer.Option("--sem-ia", help="Só números e gráficos, sem chamar a IA.")] = False,
+    saida: Annotated[Path | None, typer.Option(
+        "--saida", help="Grava o texto e os PNG nesta pasta (não envia nada ao Telegram).")] = None,
+    auto: Annotated[bool, typer.Option(
+        "--auto", help="Fecha o mês passado se ainda não foi fechado e enfileira para o bot entregar "
+                       "(é o que o run-sync faz).")] = False,
+) -> None:
+    """Fechamento mensal: números, gráficos e análise da IA. Nunca envia nada ao Telegram.
+
+    Sem `--auto` é um ensaio: mostra o texto (e grava os arquivos com `--saida`), sem guardar o
+    relatório; só o consumo da IA fica registrado. Com `--auto` guarda o relatório e enfileira o
+    envio; o bot entrega na rodada seguinte, respeitando o horário de silêncio.
+    """
+    from fin.report import closing as closing_mod
+    from fin.report import service
+    with _errors(), _open(load_db_path()) as conn:
+        today, now = _today(), _now_utc()
+        ai = None if sem_ia else _ai_factory()
+        if auto:
+            if mes or saida:
+                raise ValueError("--auto não combina com mês nem com --saida")
+            done = service.auto_close(conn, ai, today, now, conn.commit)
+            typer.echo(f"Fechamento de {done} guardado e enfileirado para o Telegram." if done
+                       else "Nada a fechar (mês passado já fechado ou sem transações).")
+            return
+        month = mes or closing_mod.prev_month(today.strftime("%Y-%m"))
+        if not _MONTH_RE.fullmatch(month):
+            raise ValueError("mês inválido; use AAAA-MM")
+        if month > today.strftime("%Y-%m"):
+            raise ValueError("esse mês ainda não começou")
+        if not closing_mod.has_data(conn, month):
+            raise ValueError(f"não há transações em {closing_mod.month_label(month)}")
+        built = service.build(conn, ai, month, today, now, conn.commit)
+        conn.commit()
+        charts = built.charts()
+        typer.echo(built.text)
+        if saida is None:
+            typer.echo(f"\n[{len(charts)} gráficos; use --saida PASTA para gravar os PNG]", err=True)
+            return
+        saida.mkdir(parents=True, exist_ok=True)
+        legendas = []
+        for i, (caption, png) in enumerate(charts, 1):
+            (saida / f"grafico-{i}-{month}.png").write_bytes(png)
+            legendas.append(f"grafico-{i}-{month}.png: {caption}")
+        body = built.text + "\n\n---\nGráficos:\n" + "\n".join(legendas) + "\n"
+        (saida / f"fechamento-{month}.txt").write_text(body, encoding="utf-8")
+        typer.echo(f"\n[gravado em {saida}: fechamento-{month}.txt e {len(charts)} PNG]", err=True)
+
+
 @app.command("telegram-chat-id")
 def telegram_chat_id() -> None:
     """Mostra o chat id de quem mandou mensagem ao bot (só exige TELEGRAM_BOT_TOKEN)."""

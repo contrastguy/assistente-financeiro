@@ -433,3 +433,72 @@ def test_metas_parcelas_reserva_commands_run_on_empty_db(db_path, cli_runner, mo
     assert "Nenhuma compra parcelada" in cli_runner.invoke(app, ["parcelas"]).output
     assert "3 meses de histórico" in cli_runner.invoke(app, ["reserva"]).output
     assert cli_runner.invoke(app, ["reserva", "--alvo", "99"]).exit_code == 1
+
+
+def _closing_db(db_path):
+    from tests.factories import add_account, add_history, add_item, add_tx
+    conn = connect(db_path)
+    migrate(conn)
+    add_item(conn)
+    acc = add_account(conn)
+    add_history(conn, acc, {f"2026-{m:02d}": {"Eating out": 100_000} for m in range(3, 11)})
+    add_tx(conn, acc, "2026-10-05", "SALARIO", 500_000, category="Salary")
+    conn.commit()
+    conn.close()
+
+
+class _ClosingAi:
+    def __init__(self):
+        self.n = 0
+
+    def ask(self, system, prompt, schema):
+        from fin.chat.claude_cli import AiResult
+        self.n += 1
+        return AiResult({"summary": "Mês calmo.", "highlights": [], "attention": []}, "", 10, 5, 0.01)
+
+
+def test_fechamento_rehearsal_prints_text_and_writes_files_without_storing(db_path, cli_runner, monkeypatch, tmp_path):
+    _closing_db(db_path)
+    ai = _ClosingAi()
+    monkeypatch.setattr(cli, "_ai_factory", lambda: ai)
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 4))
+    out = tmp_path / "saida"
+    r = cli_runner.invoke(app, ["fechamento", "--saida", str(out)])
+    assert r.exit_code == 0, r.output
+    assert "Fechamento de outubro/2026" in r.stdout and "Mês calmo." in r.stdout and ai.n == 1
+    assert (out / "fechamento-2026-10.txt").read_text(encoding="utf-8").startswith("📊")
+    pngs = sorted(p.name for p in out.glob("*.png"))
+    assert pngs and pngs[0].startswith("grafico-1-2026-10")
+    assert (out / pngs[0]).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    conn = connect(db_path)
+    assert conn.execute("SELECT count(*) FROM monthly_reports").fetchone()[0] == 0  # ensaio
+
+
+def test_fechamento_without_ai(db_path, cli_runner, monkeypatch):
+    _closing_db(db_path)
+    monkeypatch.setattr(cli, "_ai_factory", lambda: pytest.fail("não deve chamar a IA"))
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 4))
+    r = cli_runner.invoke(app, ["fechamento", "2026-10", "--sem-ia"])
+    assert r.exit_code == 0 and "Sem análise por IA" in r.stdout
+
+
+def test_fechamento_auto_stores_and_queues_once_and_never_sends(db_path, cli_runner, monkeypatch):
+    _closing_db(db_path)
+    ai = _ClosingAi()
+    monkeypatch.setattr(cli, "_ai_factory", lambda: ai)
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 4))
+    r = cli_runner.invoke(app, ["fechamento", "--auto"])
+    assert r.exit_code == 0 and "2026-10 guardado e enfileirado" in r.stdout
+    again = cli_runner.invoke(app, ["fechamento", "--auto"])
+    assert "Nada a fechar" in again.stdout and ai.n == 1
+    conn = connect(db_path)
+    assert conn.execute("SELECT count(*) FROM monthly_reports").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM report_items WHERE sent_at IS NULL").fetchone()[0] >= 3
+
+
+@pytest.mark.parametrize("args", [["2026-13"], ["2027-01"], ["2020-01"], ["--auto", "2026-10"]])
+def test_fechamento_bad_input_is_friendly(db_path, cli_runner, monkeypatch, args):
+    _closing_db(db_path)
+    monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 4))
+    r = cli_runner.invoke(app, ["fechamento", "--sem-ia", *args])
+    assert r.exit_code == 1 and "Traceback" not in r.output and r.stderr.startswith("Erro:")
