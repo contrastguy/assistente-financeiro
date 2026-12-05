@@ -10,6 +10,8 @@ import struct
 import unicodedata
 import zlib
 
+from fin.fmt import format_brl
+
 WHITE, GRID, AXIS = (255, 255, 255), (228, 228, 228), (60, 60, 60)
 BAND, LINE, ALT, TARGET, BAR_BG, BAR = ((198, 219, 239), (31, 78, 121), (130, 130, 130),
                                         (200, 40, 40), (232, 232, 232), (46, 125, 50))
@@ -197,4 +199,70 @@ def progress_chart(items: list[tuple[str, int, str]], width: int = 720) -> bytes
         c.rect(12, y + 18, width - 12, y + 32, BAR_BG)
         c.rect(12, y + 18, 12 + round((width - 24) * max(min(pct, 100), 0) / 100), y + 32, BAR)
         c.text(width - 12, y, label, anchor="r")
+    return c.png()
+
+
+_MONTHS = ("JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ")
+
+
+def flow_chart(series: list[tuple[str, int, int]], title: str = "", subtitle: str = "",
+               width: int = 720, height: int = 405) -> bytes:
+    """Entradas x saídas por mês: barras pareadas (verde = entradas, azul = saídas).
+
+    `series` = [("2026-11", entradas_centavos, saídas_centavos), ...] do mais antigo ao mais novo;
+    o último mês (o fechado) leva um traço de destaque embaixo do rótulo."""
+    c = Canvas(width, height)
+    left, right, top, bottom = 110, 20, 70, 44
+    pw, ph = width - left - right, height - top - bottom
+    ymax = _nice_top(max([max(i, o) for _, i, o in series] + [1]))
+    for i in range(5):
+        v = ymax * i / 4
+        y = top + ph - round(v / ymax * ph)
+        c.line(left, y, left + pw, y, GRID)
+        c.text(left - 8, y - 7, money_label(v), anchor="r")
+    n = max(len(series), 1)
+    slot = pw // n
+    bar = max(slot // 3, 6)
+    for k, (month, inc, out) in enumerate(series):
+        x0 = left + k * slot + (slot - 2 * bar - 4) // 2
+        for j, (val, color) in enumerate(((inc, BAR), (out, LINE))):
+            h = round(max(val, 0) / ymax * ph)
+            c.rect(x0 + j * (bar + 4), top + ph - h, x0 + j * (bar + 4) + bar, top + ph, color)
+        c.text(left + k * slot + slot // 2, top + ph + 10, _MONTHS[int(month[5:7]) - 1], anchor="c")
+        if k == n - 1:
+            c.line(left + k * slot + 8, top + ph + 30, left + (k + 1) * slot - 8, top + ph + 30, AXIS, thick=2)
+    c.line(left, top, left, top + ph, AXIS)
+    c.line(left, top + ph, left + pw, top + ph, AXIS)
+    if title:
+        c.text(left, 10, title)
+    c.rect(left, 36, left + 12, 48, BAR)
+    c.text(left + 18, 36, "ENTRADAS")
+    c.rect(left + 150, 36, left + 162, 48, LINE)
+    c.text(left + 168, 36, "SAIDAS")
+    if subtitle:
+        c.text(width - 12, 10, subtitle, anchor="r")
+    return c.png()
+
+
+def budget_chart(rows: list[tuple[str, int, int | None, bool]], title: str = "",
+                 width: int = 900) -> bytes:
+    """Gasto por categoria contra o orçamento: (categoria, gasto, orçamento ou None, estourou).
+
+    Barra verde = gasto (vermelha se estourou); traço escuro = orçamento. Rótulo à direita."""
+    row_h, head = 36, 44
+    c = Canvas(width, head + row_h * max(len(rows), 1) + 10)
+    if title:
+        c.text(12, 12, title)
+    x0, x1 = 250, width - 330
+    top = max([max(s, b or 0) for _, s, b, _ in rows] + [1])
+    for i, (name, spent, budget, over) in enumerate(rows):
+        y = head + i * row_h
+        c.text(12, y + 6, name[:19])
+        c.rect(x0, y + 4, x1, y + 24, BAR_BG)
+        c.rect(x0, y + 4, x0 + round((x1 - x0) * spent / top), y + 24, TARGET if over else BAR)
+        if budget:
+            bx = x0 + round((x1 - x0) * budget / top)
+            c.line(bx, y, bx, y + 28, AXIS, thick=3)
+        label = format_brl(spent) + (f" / {format_brl(budget)}" if budget else "")
+        c.text(width - 12, y + 6, label, anchor="r")
     return c.png()
