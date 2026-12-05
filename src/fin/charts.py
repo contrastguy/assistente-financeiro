@@ -205,18 +205,26 @@ def progress_chart(items: list[tuple[str, int, str]], width: int = 720) -> bytes
 _MONTHS = ("JAN", "FEV", "MAR", "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ")
 
 
-def flow_chart(series: list[tuple[str, int, int]], title: str = "", subtitle: str = "",
+def _axis(top: float, parts: int = 4) -> tuple[float, float]:
+    """(degrau, teto) com degrau redondo (1, 2, 2,5, 5 x 10^k) e no máximo ~`parts` degraus."""
+    raw = max(top, 1) / parts
+    mag = 10 ** (len(str(int(raw))) - 1) if raw >= 1 else 1
+    step = next(k * mag for k in (1, 2, 2.5, 5, 10) if k * mag >= raw)
+    return step, step * -(-max(top, 1) // step)
+
+
+def flow_chart(series: list[tuple[str, int, int]], title: str = "",
                width: int = 720, height: int = 405) -> bytes:
     """Entradas x saídas por mês: barras pareadas (verde = entradas, azul = saídas).
 
     `series` = [("2026-11", entradas_centavos, saídas_centavos), ...] do mais antigo ao mais novo;
     o último mês (o fechado) leva um traço de destaque embaixo do rótulo."""
     c = Canvas(width, height)
-    left, right, top, bottom = 110, 20, 70, 44
+    left, right, top, bottom = 150, 20, 70, 44
     pw, ph = width - left - right, height - top - bottom
-    ymax = _nice_top(max([max(i, o) for _, i, o in series] + [1]))
-    for i in range(5):
-        v = ymax * i / 4
+    step, ymax = _axis(max([max(i, o) for _, i, o in series] + [1]))
+    for k in range(int(round(ymax / step)) + 1):
+        v = step * k
         y = top + ph - round(v / ymax * ph)
         c.line(left, y, left + pw, y, GRID)
         c.text(left - 8, y - 7, money_label(v), anchor="r")
@@ -234,13 +242,11 @@ def flow_chart(series: list[tuple[str, int, int]], title: str = "", subtitle: st
     c.line(left, top, left, top + ph, AXIS)
     c.line(left, top + ph, left + pw, top + ph, AXIS)
     if title:
-        c.text(left, 10, title)
-    c.rect(left, 36, left + 12, 48, BAR)
-    c.text(left + 18, 36, "ENTRADAS")
-    c.rect(left + 150, 36, left + 162, 48, LINE)
-    c.text(left + 168, 36, "SAIDAS")
-    if subtitle:
-        c.text(width - 12, 10, subtitle, anchor="r")
+        c.text(12, 10, title)
+    c.rect(left, 38, left + 12, 50, BAR)
+    c.text(left + 18, 38, "ENTRADAS")
+    c.rect(left + 150, 38, left + 162, 50, LINE)
+    c.text(left + 168, 38, "SAIDAS")
     return c.png()
 
 
@@ -253,11 +259,11 @@ def budget_chart(rows: list[tuple[str, int, int | None, bool]], title: str = "",
     c = Canvas(width, head + row_h * max(len(rows), 1) + 10)
     if title:
         c.text(12, 12, title)
-    x0, x1 = 250, width - 330
+    x0, x1 = 300, width - 330
     top = max([max(s, b or 0) for _, s, b, _ in rows] + [1])
     for i, (name, spent, budget, over) in enumerate(rows):
         y = head + i * row_h
-        c.text(12, y + 6, name[:19])
+        c.text(12, y + 6, name[:24])
         c.rect(x0, y + 4, x1, y + 24, BAR_BG)
         c.rect(x0, y + 4, x0 + round((x1 - x0) * spent / top), y + 24, TARGET if over else BAR)
         if budget:

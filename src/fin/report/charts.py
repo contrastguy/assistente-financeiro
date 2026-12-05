@@ -11,10 +11,10 @@ def build(c: dict) -> list[tuple[str, bytes]]:
     f = c["flow"]
     series = [(s["month"], s["income_cents"], s["spent_cents"]) for s in f["series"]]
     if any(i or o for _, i, o in series):
+        short = f"{c['month'][5:7]}/{c['month'][:4]}"
         out.append((f"Entradas × saídas, 6 meses até {c['label']}",
-                    charts.flow_chart(series, title=f"FLUXO ATE {c['label'].upper()}",
-                                      subtitle=f"ENTRADAS {format_brl(f['income_cents'])}"
-                                               f"  SAIDAS {format_brl(f['spent_cents'])}")))
+                    charts.flow_chart(series, title=f"{short} ENTRADAS {format_brl(f['income_cents'])}"
+                                                    f"  SAIDAS {format_brl(f['spent_cents'])}")))
     cats = c["categories"]["top"]
     if cats:
         budget = {r["category"]: r for r in (c["budget"] or {}).get("lines", [])}

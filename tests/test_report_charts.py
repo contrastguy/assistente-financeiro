@@ -13,7 +13,7 @@ SERIES = [("2026-06", 100_000, 80_000), ("2026-07", 0, 0), ("2026-08", 500_000, 
 
 
 def test_flow_chart_is_valid_png_with_bars_in_the_right_colors():
-    w, h, px = decode(charts.flow_chart(SERIES, title="FLUXO", subtitle="X"))
+    w, h, px = decode(charts.flow_chart(SERIES, title="FLUXO"))
     assert (w, h) == (720, 405)
     colors = {px(x, y) for x in range(0, w, 3) for y in range(0, h, 3)}
     assert charts.BAR in colors and charts.LINE in colors
