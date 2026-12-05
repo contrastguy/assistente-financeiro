@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -502,3 +503,46 @@ def test_fechamento_bad_input_is_friendly(db_path, cli_runner, monkeypatch, args
     monkeypatch.setattr(cli, "_today", lambda: date(2026, 11, 4))
     r = cli_runner.invoke(app, ["fechamento", "--sem-ia", *args])
     assert r.exit_code == 1 and "Traceback" not in r.output and r.stderr.startswith("Erro:")
+
+
+# --- instância única (bot e sync) ---
+
+def test_bot_refuses_a_second_instance_with_exit_3(cli_runner, db_path, monkeypatch):
+    from fin.singleton import InstanceLock
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "7")
+    monkeypatch.setattr("fin.telegram.bot.run_bot", lambda *a, **k: pytest.fail("não deveria subir"))
+    with InstanceLock(db_path.parent / "bot.lock"):
+        r = cli_runner.invoke(app, ["bot"])
+    assert r.exit_code == cli.EXIT_ALREADY_RUNNING == 3
+    assert "o bot já está em execução" in r.stderr and "Traceback" not in r.output
+
+
+def test_bot_takes_and_releases_the_lock(cli_runner, db_path, monkeypatch):
+    from fin.singleton import InstanceLock, read_pid
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "7")
+    seen = {}
+
+    def fake_run_bot(settings, **kw):
+        seen["pid"] = read_pid(db_path.parent / "bot.lock")
+
+    monkeypatch.setattr("fin.telegram.bot.run_bot", fake_run_bot)
+    r = cli_runner.invoke(app, ["bot"])
+    assert r.exit_code == 0 and seen["pid"] == os.getpid()
+    InstanceLock(db_path.parent / "bot.lock").acquire()  # liberou ao sair
+
+
+def test_missing_telegram_config_still_reports_config_error_and_frees_the_lock(cli_runner, db_path, monkeypatch):
+    from fin.singleton import InstanceLock
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    r = cli_runner.invoke(app, ["bot"])
+    assert r.exit_code == 1 and "TELEGRAM_BOT_TOKEN" in r.output
+    InstanceLock(db_path.parent / "bot.lock").acquire()
+
+
+def test_sync_refuses_while_another_sync_runs(cli_runner, db_path, use_fake):
+    from fin.singleton import InstanceLock
+    with InstanceLock(db_path.parent / "sync.lock"):
+        r = cli_runner.invoke(app, ["sync"])
+    assert r.exit_code == 3 and "outro sync já está em execução" in r.stderr

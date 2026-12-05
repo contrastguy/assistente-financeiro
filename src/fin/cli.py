@@ -29,10 +29,12 @@ from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
 from fin.ofx_import import import_ofx
 from fin.pluggy.client import PluggyClient, PluggyError
+from fin.singleton import AlreadyRunning, InstanceLock
 from fin.sync import run_sync
 from fin.telegram.client import TelegramClient, TelegramError
 
 _TZ = ZoneInfo("America/Sao_Paulo")
+EXIT_ALREADY_RUNNING = 3  # os scripts agendados reconhecem este código (instância anterior viva)
 _MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 
 app = typer.Typer(
@@ -105,6 +107,22 @@ def _errors() -> Iterator[None]:
 
 
 @contextmanager
+def _single_instance(db_path: Path, name: str, what: str) -> Iterator[None]:
+    """Garante uma única instância (`<pasta do banco>/<name>.lock`); outra viva = exit 3."""
+    lock = InstanceLock(Path(db_path).parent / f"{name}.lock")
+    try:
+        lock.acquire()
+    except AlreadyRunning as exc:
+        pid = f" (PID {exc.pid})" if exc.pid else ""
+        typer.echo(f"Erro: {what} já está em execução{pid}; esta cópia não vai subir.", err=True)
+        raise typer.Exit(EXIT_ALREADY_RUNNING) from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
 def _open(db_path: Path) -> Iterator[sqlite3.Connection]:
     conn = connect(db_path)
     try:
@@ -120,9 +138,10 @@ def sync(json_out: JsonOpt = False) -> None:
     with _errors():
         settings = load_settings()
         client = client_factory(settings)
-        with _open(settings.db_path) as conn:
-            results = run_sync(conn, client, settings.item_ids, _today(), _now())
-            levels = dict(conn.execute("SELECT id, health_level FROM items").fetchall())
+        with _single_instance(settings.db_path, "sync", "outro sync"):
+            with _open(settings.db_path) as conn:
+                results = run_sync(conn, client, settings.item_ids, _today(), _now())
+                levels = dict(conn.execute("SELECT id, health_level FROM items").fetchall())
     rows = [{"item_id": r.item_id, "ok": r.ok, "health_level": levels.get(r.item_id),
              "message": r.message} for r in results]
     if json_out:
@@ -159,7 +178,7 @@ def bot() -> None:
     from fin.chat.claude_cli import ClaudeCli
     from fin.market.refresh import daily_job as market_job
     from fin.telegram.bot import run_bot
-    with _errors():
+    with _errors(), _single_instance(load_db_path(), "bot", "o bot"):
         settings = load_telegram_settings()
         logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
