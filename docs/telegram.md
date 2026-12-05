@@ -65,11 +65,34 @@ Para remover as duas: `pwsh scripts\register-tasks.ps1 -Unregister`.
 Para rodar o bot no terminal, sem a tarefa, pare a tarefa antes (dois bots lendo o mesmo token dão erro 409 no Telegram e mandam mensagens repetidas):
 
 ```powershell
-Stop-ScheduledTask fin-bot
+pwsh scripts\restart-bot.ps1 -Stop
 uv run python -m fin bot
 ```
 
-Ctrl+C encerra. Depois, para voltar ao normal: `Start-ScheduledTask fin-bot`.
+Ctrl+C encerra. Depois, para voltar ao normal: `Start-ScheduledTask fin-bot`. (Se esquecer de parar, o `fin bot` do terminal recusa: sai com código 3 dizendo que o bot já está em execução.)
+
+### Parar e reiniciar o bot (e o fin-sync)
+
+**Não use `Stop-ScheduledTask fin-bot` sozinho.** Ele mata só o `conhost.exe` da tarefa; a cadeia filha (`pwsh` → `uv` → `python` → `python`) fica órfã e continua rodando. Se uma tarefa nova subir, as duas instâncias disputam o `getUpdates` (erro 409 Conflict e mensagens repetidas).
+
+```powershell
+pwsh scripts\restart-bot.ps1             # para tudo e sobe de novo; confere que ficou uma instância só
+pwsh scripts\restart-bot.ps1 -Stop       # só para (não sobe de novo)
+pwsh scripts\restart-bot.ps1 -DryRun     # só lista o que seria parado, sem mudar nada
+pwsh scripts\stop-sync.ps1               # para um fin-sync em andamento (sync, vigia, fechamento)
+```
+
+O `restart-bot.ps1` para a tarefa, acha todos os processos do bot pela linha de comando (supervisor `run-bot.ps1`, `uv`, `python`, `conhost`), mata a árvore e espera sumirem; depois sobe a tarefa e só diz `Bot no ar: PID ..., um supervisor (PID ...)` quando o `python` gravou o PID na trava e há exatamente um supervisor. Termina com código 1 e a lista dos processos se algo não parou ou o bot não subiu. O `stop-sync.ps1` faz o mesmo para o `fin-sync`, mas não inicia nada (o sync roda no horário; para coletar agora: `uv run python -m fin sync`).
+
+Três camadas impedem duas instâncias:
+
+1. **Trava no Python** (`src/fin/singleton.py`): `fin bot` segura `data\bot.lock` (e `fin sync`, `data\sync.lock`) enquanto vive; o sistema solta a trava quando o processo morre, mesmo com kill. O PID fica escrito no começo do arquivo. Quem encontra a trava ocupada sai com **código 3** ("já em execução"), antes de ler o token. Como o órfão segura a trava, uma segunda instância nunca sobe ao lado dele.
+2. **Supervisor** (`run-bot.ps1`): com código 3, espera 5 s e tenta de novo (até 12 vezes, para o caso de a anterior estar sendo parada); depois desiste sem alarde. O `run-sync.ps1` com código 3 registra no log e termina sem rodar vigia nem fechamento (quem tem a trava cuida disso).
+3. **Vigia do pai** (`lib-procs.ps1`): quando o script roda pela tarefa, uma thread confere a cada 5 s se o `conhost` pai ainda existe; se sumiu (o `Stop-ScheduledTask`, ou o fim da sessão), encerra a própria árvore e registra `conhost pai encerrado` no log. Em terminal interativo o vigia não age.
+
+Nota: o bot que estiver rodando quando esta mudança for aplicada ainda é o código antigo (sem trava nem vigia). O primeiro reinício deve ser pelo `restart-bot.ps1`, que acha o processo antigo pela linha de comando.
+
+Validar sem mexer na produção: `pwsh scripts\restart-bot.ps1 -DryRun` (lista a cadeia viva), e `uv run python -m pytest -q -W error tests\test_scripts_procs.py` (testes com tarefa agendada temporária e bot de mentira, marcados para nunca tocar no bot real).
 
 ## 7. Conversa livre e orçamento (E2)
 
