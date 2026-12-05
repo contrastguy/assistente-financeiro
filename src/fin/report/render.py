@@ -43,7 +43,8 @@ def _last_sync(iso: str | None) -> str:
     return dt.astimezone(_TZ).strftime("%d/%m às %H:%M")
 
 
-def render(c: dict, analysis: dict | None, ai_status: str) -> str:
+def render(c: dict, analysis: dict | None, ai_status: str, for_ai: bool = False) -> str:
+    """Texto do fechamento. `for_ai=True` omite a seção de análise (são os FATOS que a IA lê)."""
     f = c["flow"]
     prev = _month_name(f["prev_month"])
     head = f"📊 Fechamento de {c['label']}"
@@ -60,15 +61,19 @@ def render(c: dict, analysis: dict | None, ai_status: str) -> str:
     else:
         out.append(f"Sem dados de {prev} para comparar.")
 
-    out.append("")
-    out.append("🧠 Análise")
-    if analysis:
-        out.append(analysis["summary"])
-        out += [f"• {t}" for t in analysis["highlights"]]
-        if analysis["attention"]:
-            out.append("Para ficar de olho: " + " ".join(analysis["attention"]))
-    else:
-        out.append(AI_UNAVAILABLE if ai_status == "failed" else "(Sem análise por IA neste relatório.)")
+    if not for_ai:
+        out.append("")
+        out.append("🧠 Análise")
+        if analysis:
+            out.append(analysis["summary"])
+            out += [f"• {t}" for t in analysis["highlights"]]
+            if analysis["attention"]:
+                out.append("Para ficar de olho: " + " ".join(analysis["attention"]))
+            if analysis.get("unverified"):
+                out.append("⚠️ Confira: " + ", ".join(analysis["unverified"]) + " não aparecem nos"
+                           " números deste relatório; trate como estimativa do assistente.")
+        else:
+            out.append(AI_UNAVAILABLE if ai_status == "failed" else "(Sem análise por IA neste relatório.)")
 
     cats = c["categories"]
     if cats["top"]:
