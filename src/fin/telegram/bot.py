@@ -12,6 +12,7 @@ from fin.chat import history, proposals
 from fin.config import TelegramSettings
 from fin.db import connect, migrate
 from fin.telegram.client import TelegramClient, TelegramError
+from fin.report import service as report_service
 from fin.telegram.delivery import build_digest, flush_outbox
 from fin.telegram.handlers import handle_update
 from fin.vigia.config import VigiaConfig
@@ -73,6 +74,8 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
     build_digest(conn, now_utc, cfg)
     conn.commit()
     flush_outbox(conn, client, chat_id, now_utc, conn.commit)
+    conn.commit()
+    report_service.deliver(conn, client, chat_id, now_utc, conn.commit)  # fechamento mensal
     conn.commit()
 
 

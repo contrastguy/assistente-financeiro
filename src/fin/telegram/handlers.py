@@ -22,6 +22,8 @@ from fin.normalize import local_date
 from fin.organizer import goals as G
 from fin.organizer import watch
 from fin.organizer.budget import budget_status
+from fin.report import closing as report_closing
+from fin.report import service as report_service
 from fin.telegram.client import TelegramError
 from fin.telegram.delivery import split_text
 from fin.vigia.rules import item_accounts_label
@@ -36,6 +38,7 @@ AJUDA = (
     "/orcamento [AAAA-MM] - gasto do mês contra o orçamento\n"
     "/vigias - seus avisos de limite (criados na conversa) e como removê-los\n"
     "/metas - suas metas, progresso, aporte necessário e data provável\n"
+    "/fechamento [AAAA-MM] - fechamento do mês com gráficos (padrão: o mês passado; \"refazer\" gera de novo)\n"
     "/parcelas - compras parceladas em andamento e o que já está comprometido\n"
     "/cartoes - cartões de cada conta de cartão (para marcar um adicional como não seu)\n"
     "/mercado - CDI, Selic, IPCA, Focus e Tesouro, com a data de cada fonte\n"
@@ -253,6 +256,27 @@ def _goals_chart(conn: sqlite3.Connection, today: date) -> bytes | None:
         for g in goals])
 
 
+def _fechamento(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, today: date,
+                now_utc: datetime, commit: Callable[[], None]) -> None:
+    """`/fechamento [AAAA-MM] [refazer]`: texto e gráficos do mês (padrão: o mês passado)."""
+    args = [a.lower() for a in text.split()[1:]]
+    redo = "refazer" in args
+    months = [a for a in args if a != "refazer"]
+    if len(months) > 1 or (months and not _MONTH_RE.fullmatch(months[0])):
+        client.send_message(chat_id, "Use /fechamento ou /fechamento AAAA-MM (ex.: /fechamento 2026-11);"
+                                     " acrescente \"refazer\" para gerar de novo.")
+        return
+    month = months[0] if months else report_closing.prev_month(today.strftime("%Y-%m"))
+    try:
+        client.send_chat_action(chat_id, "typing")
+    except TelegramError:
+        pass  # só o "digitando..."
+    try:
+        report_service.send_now(conn, client, chat_id, ai, month, today, now_utc, commit, redo=redo)
+    except report_service.ReportError as err:
+        client.send_message(chat_id, str(err))
+
+
 def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, today: date,
                now_utc: datetime, commit: Callable[[], None]) -> None:
     """Pergunta livre: `typing`, serviço de conversa e, se há proposta, botões Salvar/Cancelar."""
@@ -295,6 +319,9 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/metas":
             client.send_message(chat_id, _metas(conn, today))
             _send_chart(client, chat_id, _goals_chart(conn, today))
+            return
+        if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/fechamento":
+            _fechamento(conn, client, chat_id, ai, text, today, now_utc, commit)
             return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/vigias":
             body, buttons = _vigias(conn, today)
