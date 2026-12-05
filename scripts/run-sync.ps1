@@ -8,6 +8,8 @@ $env:PYTHONUTF8 = '1'
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+. (Join-Path $PSScriptRoot 'lib-procs.ps1')
+$watchSeconds = if ($env:FIN_WATCHDOG_SECONDS) { [int]$env:FIN_WATCHDOG_SECONDS } else { 5 }
 
 $logDir = Join-Path $root 'data\logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -39,9 +41,16 @@ if (-not $uv) {
 Write-Log ("[{0}] fin sync iniciado" -f (Get-Date -Format 's'))
 # Redireciona stdout+stderr do processo filho; erros nativos nao viram excecao do PowerShell.
 $ErrorActionPreference = 'Continue'
+# Stop-ScheduledTask mata so o conhost; o vigia encerra esta arvore quando o conhost some.
+$watchdog = Start-ParentWatchdog -LogFile $log -IntervalSeconds $watchSeconds
 & $uv run python -m fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 $code = $LASTEXITCODE
 Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $code)
+if ($code -eq 3) {
+    # Outro fin sync ja esta rodando (trava data\sync.lock): ele cuida do vigia e do fechamento.
+    Write-Log ("[{0}] outro fin-sync em andamento; esta execucao termina sem rodar vigia nem fechamento" -f (Get-Date -Format 's'))
+    exit 0
+}
 
 # O vigia roda mesmo se o sync falhou (avisa o que ja esta no banco, inclusive a falha).
 Write-Log ("[{0}] fin vigia iniciado" -f (Get-Date -Format 's'))
