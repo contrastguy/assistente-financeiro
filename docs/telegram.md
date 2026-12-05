@@ -99,7 +99,7 @@ Vai para a IA: saldos e faturas por nome de conta, gasto por categoria, orçamen
 - **Gráficos:** o leque do "e se" e as barras de `/metas` são PNGs gerados localmente (sem dependência nova) e enviados como foto; se algo falhar, a resposta sai só em texto.
 - **Ficou de fora (de propósito):** fechamento mensal (E4), marcação a mercado do Tesouro, aposentadoria, renda variável, fundos (E6), carteira (E7), Pierre Computer (E8).
 - **Pendência para você:** as regras tributárias (IR, IOF, poupança, LCI/LCA, custódia) foram conferidas só em fontes secundárias; cada uma aparece nas premissas com a fonte e a data (`src/fin/calc/rules.py`). Confira na norma oficial quando puder.
-- **Atualização do banco:** ao subir o código novo, `migrate` cria as tabelas novas e recria `proposals` (para aceitar os novos tipos) numa transação, sem perder linhas. Faça uma cópia de `datain.db` antes da ativação.
+- **Atualização do banco:** ao subir o código novo, `migrate` cria as tabelas novas e recria `proposals` (para aceitar os novos tipos) numa transação, sem perder linhas. Faça uma cópia de `data\fin.db` antes da ativação.
 
 ## 9. Fechamento mensal (E4)
 
