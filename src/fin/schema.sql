@@ -307,3 +307,29 @@ CREATE TABLE IF NOT EXISTS goal_accounts (
     account_id INT NOT NULL REFERENCES accounts(id),
     PRIMARY KEY (goal_id, account_id)
 ) STRICT;
+
+-- E4: fechamento mensal. `monthly_reports` guarda o relatório (e é a trava contra fechar o mesmo
+-- mês duas vezes); `report_items` é a fila de entrega em ordem (texto e depois as fotos).
+CREATE TABLE IF NOT EXISTS monthly_reports (
+    month TEXT PRIMARY KEY CHECK (month GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]'
+                                  AND substr(month, 6, 2) BETWEEN '01' AND '12'),
+    generated_at TEXT NOT NULL,
+    closing_json TEXT NOT NULL,
+    analysis_json TEXT,
+    ai_status TEXT NOT NULL CHECK (ai_status IN ('ok','failed','skipped')),
+    text TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS report_items (
+    id INTEGER PRIMARY KEY,
+    month TEXT NOT NULL REFERENCES monthly_reports(month) ON DELETE CASCADE,
+    seq INT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('text','photo')),
+    body TEXT,
+    png BLOB,
+    not_before TEXT NOT NULL,
+    sent_at TEXT,
+    attempts INT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    UNIQUE (month, seq)
+) STRICT;
