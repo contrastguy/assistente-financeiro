@@ -48,6 +48,7 @@ Todos aceitam `--json`.
 | `fin parcelas` | compras parceladas em andamento e compromisso dos próximos meses |
 | `fin reserva` | quantos meses do custo de vida a liquidez imediata cobre |
 | `fin ask "pergunta"` | pergunta à IA como no Telegram, com resposta e consumo |
+| `fin fechamento [AAAA-MM] [--sem-ia] [--saida PASTA] [--auto]` | fechamento do mês (números, gráficos PNG e análise da IA); sem `--auto` é só um ensaio no PC, nunca envia ao Telegram |
 
 Use `uv run python -m fin ...` (não `uv run fin`: o Controle de Aplicativo do Windows bloqueia o `fin.exe` gerado pelo uv). Valor que a Pluggy não informou (saldo, total de fatura) aparece como `-`.
 
@@ -67,4 +68,4 @@ Roda `fin sync` diariamente às 07:00 e no logon. Logs em `data\logs\` (30 dias)
 
 ## Telegram
 
-Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md). Conversa livre com a IA, `/orcamento` e `fin ask` (E2): seção 7 do mesmo roteiro. Dados de mercado, comparador de renda fixa, metas, "e se", reserva, parcelas e cartão adicional (E3): seção 8.
+Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md). Conversa livre com a IA, `/orcamento` e `fin ask` (E2): seção 7 do mesmo roteiro. Dados de mercado, comparador de renda fixa, metas, "e se", reserva, parcelas e cartão adicional (E3): seção 8. Fechamento mensal com gráficos e `/fechamento` (E4): seção 9.
