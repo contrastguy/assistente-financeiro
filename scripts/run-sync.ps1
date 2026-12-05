@@ -47,4 +47,11 @@ Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $
 Write-Log ("[{0}] fin vigia iniciado" -f (Get-Date -Format 's'))
 & $uv run python -m fin vigia 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 Write-Log ("[{0}] fin vigia terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
+
+# Fechamento mensal (E4): no 1o sync de cada mes fecha o mes passado, uma unica vez (idempotente;
+# se o PC estava desligado no dia 1, fecha no proximo logon). Guarda o relatorio e enfileira texto
+# e graficos: quem envia ao Telegram e o bot. Nao muda o codigo de saida do sync.
+Write-Log ("[{0}] fin fechamento iniciado" -f (Get-Date -Format 's'))
+& $uv run python -m fin fechamento --auto 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+Write-Log ("[{0}] fin fechamento terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
 exit $code
