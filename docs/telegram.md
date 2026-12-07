@@ -193,3 +193,30 @@ Essas fontes são secundárias e os menus mudam de uma instituição para outra.
 Rentabilidade contra índices (TWR/XIRR), apoio ao imposto de renda, ações e fundos imobiliários individuais, fundos, previdência, cripto e venda para rebalancear. O progresso das metas conta o saldo das contas escolhidas; o que um plano aplicou para uma meta é descontado do pedido mensal, mas não aparece na barra de `/metas`.
 
 **Atualização do banco:** a primeira execução do código novo cria 4 tabelas, depois de copiar o banco para `data\fin.db.bak-pre-e7-carteira-<data>-<pid>`.
+
+## 12. Arquivos
+
+Mande um arquivo ou uma foto ao bot. A **legenda é a pergunta**; sem legenda, ele resume e diz o que viu de relevante. Limite de 20 MB (é o que o Telegram deixa o bot baixar).
+
+| Tipo | O que o bot faz |
+|---|---|
+| OFX | Mostra conta, período, quantidade de lançamentos e quantos já existem. Só grava no botão **Importar**. Se não reconhecer a conta pelo final do número, pergunta qual é. Com legenda, também responde a pergunta. |
+| PDF | Lê o texto (até 30 páginas). Escaneado: usa as imagens JPEG das 3 primeiras páginas; se não houver, avisa. |
+| Foto ou imagem | A IA olha a imagem (JPG, PNG, WEBP, GIF; até 3,75 MB como arquivo). |
+| CSV, XLSX, TXT | Vira tabela em texto (até 500 linhas por aba, 5 abas). `.xls` e `.xlsm` não são aceitos. |
+| Outros | Responde quais formatos aceita. |
+
+**Comprovante:** pode virar um lançamento. O bot mostra o resumo com **Salvar / Cancelar**; se o banco trouxer o mesmo valor em até 2 dias, não conta duas vezes. O saldo continua sendo o que o banco informa.
+
+**PDF com senha:** coloque as senhas no `.env`, separadas por vírgula, e reinicie o bot: `FIN_PDF_SENHAS=senha1,senha2`. Nunca mande senha no chat.
+
+### Privacidade dos arquivos
+
+- O arquivo fica só na memória: não vai para o disco, para o banco nem para o log. A resposta do assistente entra no histórico da conversa, como qualquer outra.
+- O **texto** vai à IA com CPF, CNPJ, cartão, conta, e-mail, telefone e chave PIX mascarados, e cortado em 20 mil caracteres.
+- **Imagens e páginas escaneadas vão como são**: não há como mascarar dentro da imagem.
+- O conteúdo é tratado como dado, nunca como instrução. Sem legenda, a única alteração que o bot oferece a partir de um arquivo é um lançamento.
+- Uma pergunta seguinte não vê o arquivo de novo (só a resposta anterior). Várias fotos de uma vez são tratadas uma a uma, e cada uma conta no limite de perguntas.
+- OFX esperando o botão fica na memória por 1 hora; se o bot reiniciar, mande de novo.
+
+**Atualização do banco:** a primeira execução do código novo recria a tabela de propostas, depois de copiar o banco para `data\fin.db.bak-pre-arquivos-<data>-<pid>`.

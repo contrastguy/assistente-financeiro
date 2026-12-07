@@ -74,6 +74,12 @@ class TelegramSettings:
         return f"TelegramSettings(token='***', chat_id={self.chat_id!r}, db_path={self.db_path!r})"
 
 
+def load_pdf_passwords(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Senhas para abrir PDFs protegidos (FIN_PDF_SENHAS, separadas por vírgula ou ';')."""
+    raw = _environ(env).get("FIN_PDF_SENHAS") or ""
+    return tuple(p.strip() for p in raw.replace(";", ",").split(",") if p.strip())
+
+
 def load_telegram_token(env: Mapping[str, str] | None = None) -> str:
     """Só o token (usado por `fin telegram-chat-id`, antes de existir TELEGRAM_CHAT_ID)."""
     return _required(_environ(env), "TELEGRAM_BOT_TOKEN")

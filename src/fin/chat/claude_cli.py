@@ -5,24 +5,29 @@ ferramenta interna de saída estruturada; `--setting-sources ""` impede de herda
 hooks e permissões; `--json-schema` devolve o objeto em `structured_output`. Não usa `--bare`
 (pula OAuth/keychain, que é a autenticação da assinatura).
 
+Com imagens (spike de 07/12/2026): `--input-format stream-json` aceita um evento `user` com
+blocos de imagem em base64, mantendo `--tools ""`; a saída vira um evento por linha e a linha
+`type: result` tem o mesmo formato do envelope do `--output-format json`.
+
 O prompt vai pelo stdin (não aparece na lista de processos). O ambiente do subprocesso não
-leva TELEGRAM_* nem PLUGGY_*. Em timeout a ÁRVORE de processos é morta.
+leva TELEGRAM_*, PLUGGY_* nem FIN_PDF_*. Em timeout a ÁRVORE de processos é morta.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_MODEL = "sonnet"
 DEFAULT_TIMEOUT = 120
-_SECRET_PREFIXES = ("TELEGRAM_", "PLUGGY_")
+_SECRET_PREFIXES = ("TELEGRAM_", "PLUGGY_", "FIN_PDF_")
 
 
 class AiError(Exception):
@@ -39,6 +44,15 @@ class AiTimeout(AiError):
 
 class AiFailed(AiError):
     pass
+
+
+@dataclass(frozen=True)
+class Image:
+    media_type: str  # image/png, image/jpeg, image/gif ou image/webp
+    data: bytes
+
+    def __repr__(self) -> str:
+        return f"Image({self.media_type}, {len(self.data)} bytes)"  # conteúdo fora de logs
 
 
 @dataclass(frozen=True)
@@ -114,28 +128,51 @@ class ClaudeCli:
         self._workdir = workdir
         self._env = env
 
-    def command(self, system: str, schema: dict, exe: str) -> list[str]:
-        return [exe, "-p", "--output-format", "json", "--json-schema", json.dumps(schema),
+    def command(self, system: str, schema: dict, exe: str, stream: bool = False) -> list[str]:
+        form = (["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+                if stream else ["--output-format", "json"])
+        return [exe, "-p", *form, "--json-schema", json.dumps(schema),
                 "--tools", "", "--disable-slash-commands", "--strict-mcp-config",
                 "--no-session-persistence", "--setting-sources", "",
                 "--system-prompt", system, "--model", self.model]
 
-    def ask(self, system: str, prompt: str, schema: dict) -> AiResult:
+    def ask(self, system: str, prompt: str, schema: dict,
+            images: Sequence[Image] = ()) -> AiResult:
         exe = self._exe or find_claude()
         if not exe:
             raise AiUnavailable("claude não encontrado")
         cwd = self._workdir or str(Path(tempfile.gettempdir()) / "fin-claude-cwd")
         Path(cwd).mkdir(parents=True, exist_ok=True)
         try:
-            done = self._run(self.command(system, schema, exe), prompt, clean_env(self._env),
-                             cwd, self.timeout)
+            done = self._run(self.command(system, schema, exe, stream=bool(images)),
+                             _user_event(prompt, images) if images else prompt,
+                             clean_env(self._env), cwd, self.timeout)
         except AiError:
             raise
         except OSError:
             raise AiUnavailable("não consegui executar o claude") from None
         if done.returncode != 0:
             raise AiFailed(f"claude terminou com código {done.returncode}")
-        return parse_envelope(done.stdout)
+        return parse_envelope(_result_line(done.stdout) if images else done.stdout)
+
+
+def _user_event(prompt: str, images: Sequence[Image]) -> str:
+    content = [{"type": "image", "source": {"type": "base64", "media_type": i.media_type,
+                                            "data": base64.b64encode(i.data).decode("ascii")}}
+               for i in images]
+    content.append({"type": "text", "text": prompt})
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+
+def _result_line(stdout: str) -> str:
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return line
+    raise AiFailed("o claude não devolveu resultado")
 
 
 def parse_envelope(stdout: str) -> AiResult:

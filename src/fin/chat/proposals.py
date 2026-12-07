@@ -7,6 +7,7 @@ só se a proposta ainda está pendente e não venceu. Sem commit aqui: quem cham
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -16,12 +17,13 @@ from zoneinfo import ZoneInfo
 
 from fin import queries
 from fin.categories import add_rule
-from fin.chat.mask import clean_description
-from fin.fmt import format_brl
+from fin.chat.mask import clean_description, mask_document
+from fin.fmt import br_date, format_brl
 from fin.normalize import fold
 from fin.organizer import budget as bud
 from fin.organizer import goals as goals_mod
 from fin.organizer import watch
+from fin.reconcile import MAX_DAYS, reconcile
 
 TTL = timedelta(hours=24)
 MAX_BUDGET_CENTS = 10_000_000  # R$ 100.000,00: teto de sanidade
@@ -36,6 +38,7 @@ _FIELDS = {
     "set_card_share": {"account", "card", "weight_pct"},
     "set_goal": {"name", "target_cents", "deadline", "monthly_cents", "priority", "accounts"},
     "remove_goal": {"name"},
+    "add_transaction": {"account", "date", "amount_cents", "direction", "description"},
 }
 _TZ = ZoneInfo("America/Sao_Paulo")
 MIN_GOAL_CENTS, MAX_GOAL_CENTS = 1_000, 1_000_000_000      # R$ 10,00 a R$ 10.000.000,00
@@ -43,6 +46,8 @@ MAX_GOAL_MONTHLY_CENTS = 10_000_000                         # R$ 100.000,00 por 
 MAX_GOAL_YEARS = 50
 _DEADLINE_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 MIN_WATCH_CENTS = 1_000  # R$ 10,00
+MAX_TX_CENTS = 100_000_000  # R$ 1.000.000,00
+MAX_TX_AGE_DAYS = 365
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,8 @@ def parse_proposal(conn: sqlite3.Connection, raw: object,
         return ValidProposal(kind, {"category": cat})
     if kind == "add_watch_rule":
         return _parse_watch(conn, raw)
+    if kind == "add_transaction":
+        return _parse_transaction(conn, raw, today or datetime.now(_TZ).date())
     if kind == "set_account_share":
         return _parse_share(conn, raw)
     if kind == "set_card_share":
@@ -361,6 +368,70 @@ def _parse_watch(conn: sqlite3.Connection, raw: dict) -> ValidProposal | Proposa
                                             "limit_cents": limit, "period": period})
 
 
+def _parse_transaction(conn: sqlite3.Connection, raw: dict,
+                       today: date) -> ValidProposal | ProposalError:
+    cents = raw["amount_cents"]
+    if type(cents) is not int or not 1 <= cents <= MAX_TX_CENTS:
+        return ProposalError("valor do lançamento inválido")
+    if raw["direction"] not in ("saida", "entrada"):
+        return ProposalError("não sei se é gasto ou recebimento")
+    try:
+        day = date.fromisoformat(raw["date"])
+    except (TypeError, ValueError):
+        return ProposalError("data do lançamento inválida")
+    if not today - timedelta(days=MAX_TX_AGE_DAYS) <= day <= today:
+        return ProposalError("a data precisa ser de hoje para trás, no máximo 12 meses")
+    text = _one_line(raw["description"], 2, 60)
+    if text is None:
+        return ProposalError("descrição deve ter de 2 a 60 caracteres, numa linha só")
+    account_id, label = resolve_account(conn, raw["account"])
+    if account_id is None:
+        return ProposalError(label)
+    return ValidProposal("add_transaction", {
+        "account": label, "date": day.isoformat(), "amount_cents": cents,
+        "direction": raw["direction"], "description": mask_document(text)})
+
+
+def _signed(pl: dict) -> int:
+    return -pl["amount_cents"] if pl["direction"] == "saida" else pl["amount_cents"]
+
+
+def _transaction_summary(conn: sqlite3.Connection, pl: dict) -> str:
+    account_id, label = resolve_account(conn, pl["account"])
+    what = "gasto" if pl["direction"] == "saida" else "recebimento"
+    out = (f"Lançamento novo: {what} de {format_brl(pl['amount_cents'])} em {br_date(pl['date'])},"
+           f" '{pl['description']}', em {label}.")
+    day = date.fromisoformat(pl["date"])
+    same = conn.execute(
+        "SELECT date, description FROM v_transactions WHERE account_id = ? AND amount_cents = ?"
+        " AND substr(date, 1, 10) BETWEEN ? AND ? ORDER BY date DESC LIMIT 1",
+        (account_id, _signed(pl), (day - timedelta(days=MAX_DAYS)).isoformat(),
+         (day + timedelta(days=MAX_DAYS)).isoformat())).fetchone()
+    if same is not None:
+        return (out + f" Atenção: já existe um lançamento desse valor em {br_date(same['date'])}"
+                f" ('{clean_description(same['description'], 40)}'). Se for o mesmo, cancele.")
+    return (out + f" Se o banco trouxer o mesmo valor em até {MAX_DAYS} dias, não conta duas vezes."
+            " O saldo continua sendo o que o banco informa.")
+
+
+def _add_transaction(conn: sqlite3.Connection, pl: dict, proposal_id: int,
+                     now_utc: datetime) -> str:
+    """Grava como origem manual ('ofx'): a reconciliação marca como duplicata se o banco trouxer."""
+    account_id, label = resolve_account(conn, pl["account"])
+    digest = hashlib.sha1(f"{proposal_id}|{pl['date']}|{_signed(pl)}|{pl['description']}|"
+                          f"{_iso(now_utc)}".encode()).hexdigest()[:16]
+    tx = conn.execute(
+        "INSERT INTO transactions (account_id,source,external_id,date,description,amount_cents,"
+        "pluggy_category,status,imported_at) VALUES (?,'ofx',?,?,?,?,NULL,'POSTED',?)",
+        (account_id, f"{account_id}:REC-{digest}", pl["date"], pl["description"], _signed(pl),
+         _iso(now_utc))).lastrowid
+    reconcile(conn, account_id)
+    if conn.execute("SELECT duplicate_of FROM transactions WHERE id = ?", (tx,)).fetchone()[0]:
+        return "Esse lançamento já tinha vindo pelo banco; registrei, mas não conta de novo."
+    return (f"Salvo: {format_brl(pl['amount_cents'])} em {label} no dia {br_date(pl['date'])}"
+            f" ('{pl['description']}').")
+
+
 def _effective_label(line: bud.BudgetLine | None) -> str:
     if line is None:
         return "sem orçamento"
@@ -371,6 +442,8 @@ def _effective_label(line: bud.BudgetLine | None) -> str:
 def render_summary(conn: sqlite3.Connection, p: ValidProposal, today: date) -> str:
     """Texto exato do que será gravado, gerado pelo código."""
     pl = p.payload
+    if p.kind == "add_transaction":
+        return _transaction_summary(conn, pl)
     if p.kind == "set_budget":
         before = bud.effective_budget(conn, today).get(pl["category"])
         after = ("sem orçamento nessa categoria" if pl["amount_cents"] == 0
@@ -478,6 +551,9 @@ def _target_key(kind: str, payload: dict) -> str:
         return f"{fold(payload['account'])}:{payload['card']}"
     if kind in ("set_goal", "remove_goal"):
         return fold(payload["name"])
+    if kind == "add_transaction":
+        return (f"{fold(payload['account'])}:{payload['date']}:{payload['amount_cents']}:"
+                f"{payload['direction']}")
     return payload["category"]
 
 
@@ -525,7 +601,9 @@ def apply(conn: sqlite3.Connection, proposal_id: int, now_utc: datetime) -> Appl
         conn.execute("UPDATE proposals SET status='cancelled' WHERE id=?", (proposal_id,))
         return ApplyResult("invalid", f"Não deu para salvar: {again.reason}.")
     pl = again.payload
-    if again.kind == "set_budget":
+    if again.kind == "add_transaction":
+        msg = _add_transaction(conn, pl, proposal_id, now_utc)
+    elif again.kind == "set_budget":
         bud.set_override(conn, pl["category"], pl["amount_cents"], now_utc)
         msg = (f"Salvo: {pl['category']} sem orçamento." if pl["amount_cents"] == 0
                else f"Salvo: orçamento de {pl['category']} em {format_brl(pl['amount_cents'])}.")

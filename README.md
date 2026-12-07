@@ -68,4 +68,4 @@ Roda `fin sync` diariamente às 07:00 e no logon. Logs em `data\logs\` (30 dias)
 
 ## Telegram
 
-Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md). Conversa livre com a IA, `/orcamento` e `fin ask` (E2): seção 7 do mesmo roteiro. Dados de mercado, comparador de renda fixa, metas, "e se", reserva, parcelas e cartão adicional (E3): seção 8. Fechamento mensal com gráficos e `/fechamento` (E4): seção 9.
+Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md). Conversa livre com a IA, `/orcamento` e `fin ask` (E2): seção 7 do mesmo roteiro. Dados de mercado, comparador de renda fixa, metas, "e se", reserva, parcelas e cartão adicional (E3): seção 8. Fechamento mensal com gráficos e `/fechamento` (E4): seção 9. Arquivos enviados ao bot (OFX, PDF, foto, CSV, XLSX, TXT): seção 12.

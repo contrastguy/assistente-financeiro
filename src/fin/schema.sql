@@ -207,7 +207,8 @@ CREATE TABLE IF NOT EXISTS budget_overrides (
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule',
-                                  'set_account_share','set_goal','remove_goal','set_card_share')),
+                                  'set_account_share','set_goal','remove_goal','set_card_share',
+                                  'add_transaction')),
     payload_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),

@@ -27,6 +27,23 @@ def mask_text(text: str) -> str:
     return text
 
 
+# Documentos (PDF, planilha...) trazem número de cartão e de conta formatados, que não aparecem
+# em descrição de transação. Vêm antes das regras gerais para não sobrar um pedaço.
+_DOCUMENT_RULES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?:(?:[*•]{2,}|[xX]{4})[ .-]?){1,4}\d{3,6}(?!\d)"), "[cartao]"),
+    (re.compile(r"(?<![\d,.])(?:\d{4}[ .-]?){3}\d{1,7}(?![\d,])"), "[cartao]"),
+    (re.compile(r"(?i)\b(final)(\s*:?\s*)\d{4}(?!\d|[.,]\d)"), r"\1\2[num]"),
+    (re.compile(r"(?<![\d,./])\d{3,}-[\dxX](?![\w,.]?\d)(?!\w)"), "[conta]"),
+]
+
+
+def mask_document(text: str) -> str:
+    """`mask_text` mais cartão e agência/conta formatados, para o conteúdo de arquivos."""
+    for pattern, repl in _DOCUMENT_RULES:
+        text = pattern.sub(repl, text)
+    return mask_text(text)
+
+
 def clean_description(text: str, limit: int = 70) -> str:
     """Uma linha só, sem dado pessoal em padrão conhecido, cortada em `limit` caracteres."""
     one_line = " ".join(mask_text(text or "").split())

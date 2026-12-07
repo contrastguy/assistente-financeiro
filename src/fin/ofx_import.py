@@ -40,6 +40,14 @@ class ImportReport:
     duplicates: int
 
 
+@dataclass(frozen=True)
+class Statement:
+    txs: list[tuple]            # (fitid|None, data, centavos, descrição)
+    balance_cents: int | None
+    acct_id: str | None         # número da conta ou cartão escrito no arquivo
+    card: bool                  # fatura de cartão (CCSTMTRS)
+
+
 def _decode_sgml(raw: bytes) -> bytes:
     """Decodifica SGML (cp1252, ou utf-8 se válido e não-ASCII) e normaliza o cabeçalho."""
     try:
@@ -51,8 +59,7 @@ def _decode_sgml(raw: bytes) -> bytes:
     return text.encode("utf-8")
 
 
-def _parse(path: Path) -> OFXTree:
-    raw = path.read_bytes()
+def _parse(raw: bytes, name: str) -> OFXTree:
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
     if not raw.lstrip()[:5].lower() == b"<?xml":
@@ -61,7 +68,7 @@ def _parse(path: Path) -> OFXTree:
     try:
         tree.parse(io.BytesIO(raw))
     except Exception as exc:  # ofxtools levanta tipos variados; não vazar conteúdo
-        raise ValueError(f"Arquivo OFX inválido ou ilegível: {path.name}") from exc
+        raise ValueError(f"Arquivo OFX inválido ou ilegível: {name}") from exc
     return tree
 
 
@@ -72,12 +79,12 @@ def _text(el, tag: str) -> str | None:
     return child.text.strip() or None
 
 
-def _transactions(path: Path):
-    """Retorna (lista de (fitid|None, data, centavos, descrição), saldo_centavos|None)."""
-    root = _parse(path).getroot()
+def parse_statement(raw: bytes, name: str = "arquivo.ofx") -> Statement:
+    """Lê um extrato OFX (bytes). ValueError se for ilegível ou tiver mais de uma conta."""
+    root = _parse(raw, name).getroot()
     if len(root.findall(".//STMTRS")) + len(root.findall(".//CCSTMTRS")) > 1:
         raise ValueError(
-            f"O arquivo OFX contém mais de um extrato: {path.name}. "
+            f"O arquivo OFX contém mais de um extrato: {name}. "
             "Exporte uma conta por arquivo."
         )
     stmts = root.findall(".//STMTTRN")
@@ -86,16 +93,16 @@ def _transactions(path: Path):
         raw_date = _text(st, "DTPOSTED")
         raw_amt = _text(st, "TRNAMT")
         if not raw_date or not raw_amt:
-            raise ValueError(f"Transação OFX sem data ou valor: {path.name}")
+            raise ValueError(f"Transação OFX sem data ou valor: {name}")
         try:
             day = datetime.strptime(raw_date[:8], "%Y%m%d").date().isoformat()
             cents = to_cents(raw_amt.replace(",", "."))
         except Exception as exc:
-            raise ValueError(f"Data ou valor OFX inválido: {path.name}") from exc
+            raise ValueError(f"Data ou valor OFX inválido: {name}") from exc
         desc = _text(st, "MEMO") or _text(st, "NAME") or ""
         out.append((_text(st, "FITID"), day, cents, desc))
     if root.find(".//BANKTRANLIST") is None and not stmts:
-        raise ValueError(f"Arquivo OFX sem lista de transações: {path.name}")
+        raise ValueError(f"Arquivo OFX sem lista de transações: {name}")
     bal = None
     bal_text = _text(root, ".//LEDGERBAL/BALAMT") if root.find(".//LEDGERBAL/BALAMT") is not None else None
     if bal_text:
@@ -103,7 +110,9 @@ def _transactions(path: Path):
             bal = to_cents(bal_text.replace(",", "."))
         except Exception:
             bal = None
-    return out, bal
+    card = root.find(".//CCSTMTRS") is not None
+    source = root.find(".//CCACCTFROM" if card else ".//BANKACCTFROM")
+    return Statement(out, bal, _text(source, "ACCTID") if source is not None else None, card)
 
 
 def _external_ids(account_id: int, txs) -> list[str]:
@@ -134,13 +143,10 @@ def import_ofx(
     if (account_id is None) == (new_account_name is None):
         raise ValueError("Informe exatamente um: account_id ou new_account_name.")
     path = Path(path)
-    txs, balance = _transactions(path)  # parse antes de tocar no banco
+    statement = parse_statement(path.read_bytes(), path.name)  # antes de tocar no banco
 
     now = datetime.now().isoformat(timespec="seconds")
-    if account_id is not None:
-        if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
-            raise ValueError(f"Conta {account_id} não encontrada.")
-    else:
+    if account_id is None:
         key = f"manual:{new_account_name}"
         row = conn.execute("SELECT id FROM accounts WHERE account_key = ?", (key,)).fetchone()
         if row:
@@ -149,9 +155,27 @@ def import_ofx(
             account_id = conn.execute(
                 "INSERT INTO accounts (account_key,type,subtype,name,number_tail,balance_cents,updated_at)"
                 " VALUES (?,?,?,?,?,?,?)",
-                (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", balance, now),
+                (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", statement.balance_cents, now),
             ).lastrowid
+    return import_statement(conn, statement, account_id)
 
+
+def preview(conn: sqlite3.Connection, statement: Statement, account_id: int) -> ImportReport:
+    """O que a importação faria, sem gravar nada."""
+    conn.execute("SAVEPOINT ofx_preview")
+    try:
+        return import_statement(conn, statement, account_id)
+    finally:
+        conn.execute("ROLLBACK TO ofx_preview")
+        conn.execute("RELEASE ofx_preview")
+
+
+def import_statement(conn: sqlite3.Connection, statement: Statement,
+                     account_id: int) -> ImportReport:
+    if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
+        raise ValueError(f"Conta {account_id} não encontrada.")
+    txs = statement.txs
+    now = datetime.now().isoformat(timespec="seconds")
     inserted = skipped = 0
     new_ids: list[int] = []
     for ext_id, (_fitid, day, cents, desc) in zip(_external_ids(account_id, txs), txs):

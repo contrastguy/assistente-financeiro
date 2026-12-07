@@ -117,3 +117,39 @@ def test_run_process_real_roundtrip_via_stdin(tmp_path):
     env = {"PYTHONUTF8": "1", "SystemRoot": os.environ.get("SystemRoot", "")}
     done = cc.run_process([sys.executable, "-c", code], "olá", env, str(tmp_path), 20)
     assert done.returncode == 0 and "OLÁ" in done.stdout
+
+
+def test_images_go_as_base64_blocks_through_stream_json_with_zero_tools(tmp_path):
+    result = json.loads(envelope())
+    result["type"] = "result"
+    stdout = "\n".join([json.dumps({"type": "system", "subtype": "init"}), "ruído",
+                        json.dumps(result)]) + "\n"
+    rec = Recorder(stdout=stdout)
+    got = make(rec, workdir=str(tmp_path)).ask("S", "PERGUNTA", SCHEMA,
+                                               images=[cc.Image("image/png", b"abc")])
+    cmd, stdin, *_ = rec.calls[0]
+    assert cmd[cmd.index("--input-format") + 1] == "stream-json"
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json" and "--verbose" in cmd
+    assert cmd[cmd.index("--tools") + 1] == ""
+    for flag in ("--disable-slash-commands", "--strict-mcp-config", "--no-session-persistence"):
+        assert flag in cmd
+    event = json.loads(stdin)
+    assert stdin.endswith("\n") and event["type"] == "user"
+    assert event["message"]["content"] == [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}},
+        {"type": "text", "text": "PERGUNTA"}]
+    assert got.structured == {"reply": "oi", "proposal": None} and got.text == "oi"
+
+
+def test_stream_without_result_line_fails(tmp_path):
+    rec = Recorder(stdout='{"type": "system"}\n')
+    with pytest.raises(cc.AiFailed):
+        make(rec, workdir=str(tmp_path)).ask("S", "P", SCHEMA, images=[cc.Image("image/png", b"a")])
+
+
+def test_pdf_passwords_never_reach_the_subprocess():
+    assert cc.clean_env({"PATH": "x", "FIN_PDF_SENHAS": "123"}) == {"PATH": "x"}
+
+
+def test_image_repr_has_no_content():
+    assert "abc" not in repr(cc.Image("image/png", b"abc"))

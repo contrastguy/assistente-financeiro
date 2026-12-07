@@ -7,7 +7,7 @@ from __future__ import annotations
 import calendar
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timezone
 
 from fin import queries, stt
@@ -24,9 +24,12 @@ from fin.organizer import watch
 from fin.organizer.budget import budget_status
 from fin.report import closing as report_closing
 from fin.report import service as report_service
+from fin.telegram import files as telegram_files
 from fin.telegram import invest as telegram_invest
 from fin.telegram.client import TelegramError
 from fin.telegram.delivery import split_text
+from fin.telegram.reply import send_chart as _send_chart
+from fin.telegram.reply import send_reply, typing
 from fin.vigia.rules import item_accounts_label
 
 log = logging.getLogger("fin.handlers")
@@ -48,7 +51,8 @@ AJUDA = (
     "/investir 1000 - plano de onde aplicar; você aprova e compra\n"
     "/status - saúde das conexões\n"
     "/ajuda - esta lista\n"
-    "Você também pode mandar um áudio com a pergunta."
+    "Você também pode mandar um áudio com a pergunta, ou um arquivo (PDF, foto, OFX, CSV, XLSX, "
+    "TXT); a legenda vira a pergunta."
 )
 LIVRE = "Ainda não converso livremente (vem na próxima etapa). Comandos: /ajuda"
 
@@ -239,17 +243,6 @@ def _no_commit() -> None:
     pass
 
 
-def _send_chart(client, chat_id: int, png: bytes | None) -> None:
-    """Gráfico opcional depois do texto; qualquer falha é ignorada (o texto já é a resposta)."""
-    send = getattr(client, "send_photo", None)
-    if png is None or send is None:
-        return
-    try:
-        send(chat_id, png)
-    except TelegramError as err:
-        log.warning("envio do gráfico falhou (status=%s)", err.status)
-
-
 def _goals_chart(conn: sqlite3.Connection, today: date) -> bytes | None:
     from fin import charts
     goals = G.list_goals(conn)
@@ -285,23 +278,9 @@ def _fechamento(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, t
 def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, today: date,
                now_utc: datetime, commit: Callable[[], None]) -> None:
     """Pergunta livre: `typing`, serviço de conversa e, se há proposta, botões Salvar/Cancelar."""
-    try:
-        client.send_chat_action(chat_id, "typing")
-    except TelegramError:
-        pass  # só o "digitando..."; a resposta segue
+    typing(client, chat_id)
     reply = chat_service.answer(conn, ai, text, today, now_utc, commit)
-    parts = split_text(reply.text)
-    message_id = None
-    for i, part in enumerate(parts):
-        buttons = None
-        if reply.proposal_id is not None and i == len(parts) - 1:
-            buttons = [[("Salvar ✅", f"pr:ok:{reply.proposal_id}"),
-                        ("Cancelar", f"pr:no:{reply.proposal_id}")]]
-        message_id = client.send_message(chat_id, part, buttons)
-    if reply.proposal_id is not None and message_id is not None:
-        proposals.set_message_id(conn, reply.proposal_id, message_id)
-        commit()
-    _send_chart(client, chat_id, reply.chart)
+    send_reply(conn, client, chat_id, reply, commit)
 
 
 def _audio(conn: sqlite3.Connection, client, chat_id: int, ai, transcriber, media: dict,
@@ -342,7 +321,8 @@ def _audio(conn: sqlite3.Connection, client, chat_id: int, ai, transcriber, medi
 
 def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
                   today: date, now_utc: datetime,
-                  commit: Callable[[], None] = _no_commit, ai=None, transcriber=None) -> None:
+                  commit: Callable[[], None] = _no_commit, ai=None, transcriber=None,
+                  pdf_passwords: Sequence[str] = ()) -> None:
     """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado.
 
     `commit` (o laço do bot passa conn.commit) é chamado depois de gravar o silêncio e antes
@@ -356,6 +336,10 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         media = message.get("voice") or message.get("audio")
         if media is not None:
             _audio(conn, client, chat_id, ai, transcriber, media, today, now_utc, commit)
+            return
+        if any(k in message for k in ("document", "photo", "video", "video_note")):
+            telegram_files.message(conn, client, chat_id, ai, message, today, now_utc, commit,
+                                   pdf_passwords, LIVRE)
             return
         text = message.get("text")
         if not text or not text.strip():
@@ -386,6 +370,9 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if query.get("message", {}).get("chat", {}).get("id") != chat_id:
             return
         data = query.get("data") or ""
+        if data.startswith("fx:"):
+            telegram_files.callback(conn, client, chat_id, query, now_utc, commit)
+            return
         if data.startswith(("pf", "pl:")):
             telegram_invest.callback(conn, client, chat_id, query, today, now_utc, commit)
             return

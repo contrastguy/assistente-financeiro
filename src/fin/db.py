@@ -36,10 +36,13 @@ def _table_sql(conn: sqlite3.Connection, name: str) -> str | None:
 
 
 def _prepare_proposals(conn: sqlite3.Connection) -> None:
-    """O CHECK de proposals.kind não muda com ALTER: se a tabela ainda tem o DDL da E2 (sem
-    set_goal), ela é renomeada e recriada pelo schema.sql; `_finish_proposals` copia as linhas."""
+    """O CHECK de proposals.kind não muda com ALTER: se a tabela ainda tem um DDL antigo (sem
+    add_transaction), faz backup, renomeia e deixa o schema.sql recriar; `_finish_proposals`
+    copia as linhas."""
     sql = _table_sql(conn, "proposals")
-    if sql is not None and "set_goal" not in sql and _table_sql(conn, "proposals_old") is None:
+    if (sql is not None and "add_transaction" not in sql
+            and _table_sql(conn, "proposals_old") is None):
+        _backup(conn, "arquivos")
         conn.execute("ALTER TABLE proposals RENAME TO proposals_old")
         conn.commit()
 

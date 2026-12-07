@@ -22,13 +22,27 @@ from datetime import date, datetime
 from fin.calc import requests as calc
 from fin.chat import context as cx
 from fin.chat import history, proposals
-from fin.chat.claude_cli import AiError
+from fin.chat.claude_cli import AiError, Image
+from fin.chat.mask import mask_document
 
 log = logging.getLogger("fin.chat")
 
 FALLBACK = ("Não consegui responder agora (limite ou falha do assistente). "
             "Os comandos /saldo /gastos /orcamento continuam funcionando.")
 EMPTY = "Não entendi. Pode reformular?"
+FILE_QUESTION = ("Resuma o arquivo e diga o que achou relevante para as minhas finanças "
+                 "(valores, datas, vencimentos, cobranças estranhas).")
+MAX_FILE_CHARS = 20_000
+
+
+@dataclass(frozen=True)
+class Attachment:
+    """Arquivo que o usuário mandou. O conteúdo nunca vai para o banco nem para o log."""
+    name: str
+    text: str = ""
+    images: tuple[Image, ...] = ()
+    notes: tuple[str, ...] = ()
+    new_entries: bool = True  # False: a IA não pode propor lançamento (ex.: OFX tem botão próprio)
 
 
 @dataclass(frozen=True)
@@ -42,11 +56,32 @@ def _no_commit() -> None:
     pass
 
 
-def _call(conn, ai, now_utc: datetime, kind: str, prompt: str):
+def _file_name(attachment: Attachment) -> str:
+    return " ".join(mask_document(attachment.name).split())[:80]
+
+
+def _document(attachment: Attachment) -> str:
+    """Bloco do arquivo no prompt: mascarado ANTES de cortar, para o corte não partir um dado."""
+    body = mask_document(attachment.text)
+    notes = list(attachment.notes)
+    if len(body) > MAX_FILE_CHARS:
+        body = body[:MAX_FILE_CHARS]
+        notes.append("texto cortado: o arquivo é maior do que o que cabe aqui")
+    lines = [f"Nome: {_file_name(attachment)}"]
+    if attachment.images:
+        lines.append(f"({len(attachment.images)} imagem(ns) anexada(s) a esta mensagem)")
+    lines += [f"Observação: {n}" for n in notes]
+    if body:
+        lines += ["Conteúdo:", body]
+    return "\n".join(lines)
+
+
+def _call(conn, ai, now_utc: datetime, kind: str, prompt: str, images: tuple[Image, ...] = ()):
     """Chama a IA e registra o uso (sem conteúdo). Devolve AiResult ou None se falhou."""
     started = time.monotonic()
     try:
-        result = ai.ask(cx.SYSTEM_PROMPT, prompt, cx.RESPONSE_SCHEMA)
+        extra = {"images": images} if images else {}
+        result = ai.ask(cx.SYSTEM_PROMPT, prompt, cx.RESPONSE_SCHEMA, **extra)
     except AiError as err:
         history.record_call(conn, now_utc, kind, False, int((time.monotonic() - started) * 1000),
                             len(prompt), 0, error=type(err).__name__)
@@ -60,18 +95,28 @@ def _call(conn, ai, now_utc: datetime, kind: str, prompt: str):
 
 def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: datetime,
            commit: Callable[[], None] = _no_commit,
-           per_hour: int = history.PER_HOUR, per_day: int = history.PER_DAY) -> ChatReply:
+           per_hour: int = history.PER_HOUR, per_day: int = history.PER_DAY,
+           attachment: Attachment | None = None) -> ChatReply:
+    """Com `attachment`, `text` é a legenda (pode ser vazia)."""
     decision = history.check_rate(conn, now_utc, per_hour, per_day)
     if not decision.ok:
         return ChatReply(f"Já atingi o limite de {decision.reason}. Tente de novo em cerca de "
                          f"{decision.retry_in_minutes} min. Os comandos /saldo /gastos "
                          "/orcamento continuam funcionando.")
     past = history.todays_messages(conn, now_utc)  # antes de gravar a pergunta atual
-    history.save_message(conn, "user", text, now_utc)
+    document, images = None, ()
+    if attachment is None:
+        history.save_message(conn, "user", text, now_utc)
+    else:
+        marker = f"[enviou um arquivo: {_file_name(attachment)}]"
+        history.save_message(conn, "user", f"{marker} {text}".strip(), now_utc)
+        document, images = _document(attachment), attachment.images
+    question = text or FILE_QUESTION
     commit()  # nada de escrita pendente durante a chamada à IA
     snapshot = cx.build_snapshot(conn, today, now_utc)
 
-    result = _call(conn, ai, now_utc, "chat", cx.build_prompt(snapshot, past, text))
+    result = _call(conn, ai, now_utc, "chat",
+                   cx.build_prompt(snapshot, past, question, document=document), images)
     extras: list[str] = []
     done: calc.CalcResult | None = None
     if result is not None and result.structured is not None:
@@ -86,7 +131,9 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             extras.append(f"CÁLCULO RECUSADO: {request.reason}. Peça ao usuário o que falta.")
         if extras:
             result = _call(conn, ai, now_utc, "chat_query",
-                           cx.build_prompt(snapshot, past, text, query_result="\n\n".join(extras)))
+                           cx.build_prompt(snapshot, past, question,
+                                           query_result="\n\n".join(extras), document=document),
+                           images)
     if result is None:
         if done is not None:  # a IA falhou, mas os números existem: entrega sem o texto dela
             reply = "\n\n".join(x for x in (done.body, done.premises) if x)
@@ -102,13 +149,23 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
     if done is not None and done.premises:
         reply = f"{reply}\n\n{done.premises}"
     allowed = "\n".join([snapshot, *extras, text, *(m["text"] for m in past),
-                         done.premises if done else ""])
-    unsupported = cx.unsupported_percentages(ai_text, allowed)
+                         done.premises if done else "", document or ""])
+    # com imagem não há como saber de onde o percentual veio
+    unsupported = [] if images else cx.unsupported_percentages(ai_text, allowed)
     if unsupported:
         reply += ("\n\n⚠️ Confira: os percentuais " + ", ".join(unsupported) + " não vieram dos"
                   " dados nem do cálculo; trate como estimativa do assistente.")
     proposal_id = None
     raw = structured.get("proposal")
+    if raw is not None and attachment is not None:
+        kind = raw.get("kind") if isinstance(raw, dict) else None
+        if kind == "add_transaction" and not attachment.new_entries:
+            raw = None
+        elif kind != "add_transaction" and not text:
+            # sem legenda, nada que o usuário escreveu pede mudança: o pedido viria do arquivo
+            raw = None
+            reply += ("\n\n(Não preparei alterações a partir só do arquivo. Se quiser uma, mande "
+                      "com uma legenda dizendo o quê.)")
     if raw is not None:
         parsed = proposals.parse_proposal(conn, raw, today)
         if isinstance(parsed, proposals.ValidProposal):
@@ -118,6 +175,7 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             reply = f"{reply}\n\n{summary}\nSalvar?"
         else:
             reply = f"{reply}\n\n(Não consegui montar uma alteração válida: {parsed.reason}.)"
-    history.save_message(conn, "assistant", reply, now_utc)
+    history.save_message(conn, "assistant",
+                         reply if attachment is None else mask_document(reply), now_utc)
     commit()
     return ChatReply(reply, proposal_id, done.chart if done is not None else None)

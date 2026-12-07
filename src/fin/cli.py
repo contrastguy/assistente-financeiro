@@ -22,7 +22,7 @@ import typer
 
 from fin import queries
 from fin.categories import add_rule, list_rules
-from fin.config import (ConfigError, Settings, load_db_path, load_settings,
+from fin.config import (ConfigError, Settings, load_db_path, load_pdf_passwords, load_settings,
                         load_telegram_settings, load_telegram_token)
 from fin.db import connect, migrate
 from fin.fmt import br_date, format_brl
@@ -189,7 +189,8 @@ def bot() -> None:
             logging.getLogger("fin.bot").warning(
                 "áudio desligado: rode `fin audio --instalar` e reinicie o bot")
         try:
-            run_bot(settings, ai=ClaudeCli(), market=market_job, transcriber=transcriber)
+            run_bot(settings, ai=ClaudeCli(), market=market_job, transcriber=transcriber,
+                    pdf_passwords=load_pdf_passwords())
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
 

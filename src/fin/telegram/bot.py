@@ -5,7 +5,7 @@ import contextlib
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 
 from fin.chat import history, proposals
@@ -44,7 +44,7 @@ def _write_offset(conn, offset: int) -> None:
 
 def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
                   cfg: VigiaConfig = VigiaConfig(), poll_timeout: int = 25, ai=None,
-                  market=None, transcriber=None) -> None:
+                  market=None, transcriber=None, pdf_passwords: Sequence[str] = ()) -> None:
     """Uma rodada: busca updates, trata cada um, avança o offset e entrega a outbox.
 
     Update com erro inesperado é descartado (rollback) e pulado: o offset avança mesmo assim,
@@ -66,7 +66,7 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
         update_id = update["update_id"]
         try:
             handle_update(conn, client, chat_id, update, today, now_utc, conn.commit, ai=ai,
-                          transcriber=transcriber)
+                          transcriber=transcriber, pdf_passwords=pdf_passwords)
         except Exception as exc:  # noqa: BLE001 - log só com tipo e id, nunca o conteúdo
             conn.rollback()
             log.error("update %s descartado: %s", update_id, type(exc).__name__)
@@ -86,7 +86,7 @@ def run_bot(settings: TelegramSettings, client=None,
             clock: Callable[[], datetime] = _utc_now,
             sleep: Callable[[float], None] = time.sleep,
             max_iterations: int | None = None, ai=None, market=None,
-            transcriber=None) -> None:
+            transcriber=None, pdf_passwords: Sequence[str] = ()) -> None:
     """Laço infinito (ou `max_iterations` rodadas).
 
     Qualquer erro de uma rodada (API do Telegram, SQLite travado pelo sync, inesperado) vira
@@ -109,7 +109,7 @@ def run_bot(settings: TelegramSettings, client=None,
                     migrate(conn)
                     migrated = True
                 bot_iteration(conn, client, settings.chat_id, clock(), ai=ai, market=market,
-                              transcriber=transcriber)
+                              transcriber=transcriber, pdf_passwords=pdf_passwords)
             except TelegramError as err:  # o texto do TelegramError não tem token
                 wait = err.retry_after or backoff
                 log.error("erro do Telegram (%s); nova tentativa em %ss", err, wait)
