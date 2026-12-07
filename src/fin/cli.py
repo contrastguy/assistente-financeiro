@@ -305,8 +305,9 @@ def ask(
             buttons = [[["Salvar ✅", f"pr:ok:{reply.proposal_id}"],
                         ["Cancelar", f"pr:no:{reply.proposal_id}"]]]
             conn.execute(
-                "INSERT INTO outbox(text, buttons_json, not_before, created_at)"
-                " VALUES (?, ?, ?, ?)",
+                # 'urgent': resposta a um pedido feito agora no PC, sai mesmo no silêncio
+                "INSERT INTO outbox(text, buttons_json, not_before, created_at, urgency)"
+                " VALUES (?, ?, ?, ?, 'urgent')",
                 (f"Proposta feita no PC:\n{summary}\nSalvar?", _json.dumps(buttons), when, when))
             conn.commit()
             queued = True

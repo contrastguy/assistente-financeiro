@@ -172,7 +172,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_at TEXT,
     attempts INT NOT NULL DEFAULT 0,
     last_error TEXT,
-    telegram_message_id INT
+    telegram_message_id INT,
+    -- 'urgent' sai até no horário de silêncio; o resto espera (banco antigo: db._add_outbox_urgency)
+    urgency TEXT NOT NULL DEFAULT 'immediate' CHECK (urgency IN ('urgent','immediate','digest'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS alerts (

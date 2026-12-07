@@ -1,7 +1,9 @@
 """Acesso ao SQLite e migração."""
 from __future__ import annotations
 
+import os
 import sqlite3
+from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
@@ -51,8 +53,49 @@ def _finish_proposals(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(r[1] == column for r in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def _open_backup(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path)
+
+
+def _backup(conn: sqlite3.Connection, label: str) -> None:
+    """Cópia consistente do banco ao lado dele (<banco>.bak-pre-<label>-<quando>-<pid>), antes de
+    uma mudança de schema. Se a cópia falha, o erro sobe e nada é alterado."""
+    path = next(r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main")
+    if not path:  # banco em memória
+        return
+    dest = Path(f"{path}.bak-pre-{label}-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}")
+    copy = _open_backup(dest)
+    try:
+        conn.backup(copy)
+    except BaseException:
+        copy.close()
+        dest.unlink(missing_ok=True)
+        raise
+    copy.close()
+
+
+def _add_outbox_urgency(conn: sqlite3.Connection) -> None:
+    """outbox.urgency em banco que já existe (só ADD COLUMN, com backup antes). Linhas antigas
+    ficam com o default 'immediate', ou seja, não urgentes."""
+    if _table_sql(conn, "outbox") is None or _has_column(conn, "outbox", "urgency"):
+        return
+    _backup(conn, "outbox-urgencia")
+    try:
+        conn.execute("ALTER TABLE outbox ADD COLUMN urgency TEXT NOT NULL DEFAULT 'immediate'"
+                     " CHECK (urgency IN ('urgent','immediate','digest'))")
+    except sqlite3.OperationalError:
+        if not _has_column(conn, "outbox", "urgency"):  # senão: outro processo criou no meio-tempo
+            raise
+    conn.commit()
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     sql = resources.files("fin").joinpath("schema.sql").read_text(encoding="utf-8")
+    _add_outbox_urgency(conn)  # primeiro: o backup é do banco como estava
     _prepare_proposals(conn)
     conn.executescript(sql)
     _finish_proposals(conn)

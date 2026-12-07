@@ -87,7 +87,8 @@ def build_digest(conn: sqlite3.Connection, now_utc: datetime, cfg: VigiaConfig) 
                 buttons.append([])
             buttons[-1].append([f"🔕 {i}", f"sup:{alert_id}"])
     cur = conn.execute(
-        "INSERT INTO outbox(text, buttons_json, not_before, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO outbox(text, buttons_json, not_before, created_at, urgency)"
+        " VALUES (?, ?, ?, ?, 'digest')",
         ("\n".join(lines), json.dumps(buttons) if buttons else None, _iso(now_utc),
          _iso(now_utc)))
     outbox_id = cur.lastrowid
@@ -120,8 +121,11 @@ def _connection_resolved(conn: sqlite3.Connection, outbox_id: int) -> bool:
 
 
 def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime,
-                 commit: Callable[[], None] = _no_commit) -> int:
+                 commit: Callable[[], None] = _no_commit, cfg: VigiaConfig = VigiaConfig()) -> int:
     """Envia as linhas devidas, em ordem de id; devolve quantas saíram.
+
+    No horário de silêncio só saem as linhas urgentes; as outras esperam o `quiet_end`, mesmo
+    atrasadas (o `not_before` pode ter passado com o PC desligado).
 
     Não faz commit por conta própria: chama `commit` (o laço do bot passa conn.commit) logo
     depois de marcar cada linha como enviada ou registrar a falha, para nenhuma escrita ficar
@@ -138,7 +142,8 @@ def flush_outbox(conn: sqlite3.Connection, client, chat_id: int, now_utc: dateti
     """
     due = conn.execute(
         "SELECT id, text, buttons_json FROM outbox WHERE sent_at IS NULL AND not_before <= ?"
-        " AND attempts < ? ORDER BY id", (_iso(now_utc), _MAX_ATTEMPTS)).fetchall()
+        " AND attempts < ? AND (urgency = 'urgent' OR NOT ?) ORDER BY id",
+        (_iso(now_utc), _MAX_ATTEMPTS, is_quiet(now_utc, cfg))).fetchall()
     sent = 0
     for row_id, text, buttons_json in due:
         if _connection_resolved(conn, row_id):

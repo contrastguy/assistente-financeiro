@@ -379,7 +379,7 @@ def test_ask_proposal_goes_to_outbox_with_buttons_not_to_db(db_path, cli_runner,
     data = json.loads(r.stdout)
     assert data["proposal_queued_for_telegram"] is True and data["proposal_id"] == 1
     conn = connect(db_path)
-    text, buttons = conn.execute("select text, buttons_json from outbox").fetchone()
+    text, buttons = conn.execute("select text, buttons_json from outbox where urgency = 'urgent'").fetchone()
     assert "800,00" in text and json.loads(buttons)[0][0] == ["Salvar ✅", "pr:ok:1"]
     assert conn.execute("select count(*) from budget_overrides").fetchone()[0] == 0  # só o botão grava
 

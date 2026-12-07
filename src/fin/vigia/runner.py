@@ -44,11 +44,12 @@ def schedule_time(now_utc: datetime, urgency: str, cfg: VigiaConfig) -> datetime
 
 
 def _enqueue(conn: sqlite3.Connection, text: str, buttons: list | None, not_before: datetime,
-             now_utc: datetime) -> int:
+             now_utc: datetime, urgency: str) -> int:
     cur = conn.execute(
-        "INSERT INTO outbox(text, buttons_json, not_before, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO outbox(text, buttons_json, not_before, created_at, urgency)"
+        " VALUES (?, ?, ?, ?, ?)",
         (text, json.dumps(buttons) if buttons is not None else None, _iso(not_before),
-         _iso(now_utc)))
+         _iso(now_utc), urgency))
     return cur.lastrowid
 
 
@@ -90,7 +91,7 @@ def _process_new(conn: sqlite3.Connection, c: Candidate, now_utc: datetime,
     elif c.urgency in ("urgent", "immediate"):
         buttons = [[[_BUTTON_LABEL, f"sup:{alert_id}"]]] if c.silenceable else None
         outbox_id = _enqueue(conn, c.text, buttons, schedule_time(now_utc, c.urgency, cfg),
-                             now_utc)
+                             now_utc, c.urgency)
         conn.execute("UPDATE alerts SET status = 'queued', outbox_id = ? WHERE id = ?",
                      (outbox_id, alert_id))
         report.queued += 1
@@ -121,6 +122,6 @@ def run_vigia(conn: sqlite3.Connection, now_utc: datetime,
     cutoff = (today - timedelta(days=_INVENTORY_DAYS)).isoformat()
     items = [r for r in recurrences(conn, today, cfg) if r["last_date"][:10] >= cutoff]
     _enqueue(conn, _inventory_text(items), None, schedule_time(now_utc, "immediate", cfg),
-             now_utc)
+             now_utc, "immediate")
     conn.execute("INSERT INTO app_state(key, value) VALUES (?, ?)", (_BASELINE_KEY, _iso(now_utc)))
     return report
