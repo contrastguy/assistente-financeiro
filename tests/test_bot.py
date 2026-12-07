@@ -56,7 +56,7 @@ def test_iteration_handles_updates_and_advances_offset(conn):
 def test_iteration_skips_poison_update(conn, monkeypatch, caplog):
     seen = []
 
-    def fake_handle(conn, client, chat_id, update, today, now_utc, commit=None, ai=None):
+    def fake_handle(conn, client, chat_id, update, today, now_utc, commit=None, ai=None, transcriber=None):
         if update["update_id"] == 10:
             raise RuntimeError("boom")
         seen.append(update["update_id"])

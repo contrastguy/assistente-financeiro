@@ -175,6 +175,7 @@ def bot() -> None:
     """Roda o bot do Telegram (long polling). Ctrl+C encerra."""
     import logging
 
+    from fin import stt
     from fin.chat.claude_cli import ClaudeCli
     from fin.market.refresh import daily_job as market_job
     from fin.telegram.bot import run_bot
@@ -182,10 +183,40 @@ def bot() -> None:
         settings = load_telegram_settings()
         logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        models = stt.model_dir(settings.db_path)
+        transcriber = stt.Transcriber(models) if stt.is_installed(models) else None
+        if transcriber is None:
+            logging.getLogger("fin.bot").warning(
+                "áudio desligado: rode `fin audio --instalar` e reinicie o bot")
         try:
-            run_bot(settings, ai=ClaudeCli(), market=market_job)
+            run_bot(settings, ai=ClaudeCli(), market=market_job, transcriber=transcriber)
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
+
+
+@app.command()
+def audio(
+    arquivo: Annotated[Path | None, typer.Argument(help="Áudio para transcrever (teste).")] = None,
+    instalar: Annotated[bool, typer.Option("--instalar", help="Baixa o modelo (~1 GB), uma vez.")] = False,
+) -> None:
+    """Transcrição local dos áudios do Telegram: instalar o modelo ou testar com um arquivo."""
+    from fin import stt
+    with _errors():
+        models = stt.model_dir(load_db_path())
+        if instalar:
+            typer.echo(f"Baixando o modelo para {models} (~1 GB)...", err=True)
+            stt.install(models)
+        if not stt.is_installed(models):
+            typer.echo("Modelo não instalado. Rode: uv run python -m fin audio --instalar", err=True)
+            raise typer.Exit(1)
+        if arquivo is None:
+            typer.echo(f"Modelo instalado em {models}. Reinicie o bot para ele ouvir áudios.")
+            return
+        try:
+            typer.echo(stt.Transcriber(models).transcribe(arquivo.read_bytes()) or "(sem fala)")
+        except (stt.SttError, OSError) as exc:
+            typer.echo(f"Erro: {exc}", err=True)
+            raise typer.Exit(1) from None
 
 
 def _market_http():

@@ -9,7 +9,10 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
+    "numpy>=2.5",
     "ofxtools>=1.1.1",
+    "onnx-asr[hub]>=0.12",
+    "onnxruntime>=1.32",
     "python-dotenv>=1.2.4",
     "typer>=0.28.0",
     "tzdata>=2026.6",

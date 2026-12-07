@@ -65,6 +65,24 @@ class TelegramClient:
             )
         return body.get("result")
 
+    def download_file(self, file_id: str, max_bytes: int) -> bytes:
+        """Baixa um arquivo recebido (áudio). A URL de download leva o token: o erro não a mostra."""
+        info = self._call("getFile", {"file_id": file_id})
+        path = info.get("file_path") if isinstance(info, dict) else None
+        if not isinstance(path, str):
+            raise TelegramError("getFile", None, "sem caminho do arquivo")
+        resp = None
+        try:
+            resp = self._http.get(f"{BASE_URL}/file/bot{self._token}/{path}", timeout=60)
+        except httpx.HTTPError:
+            pass
+        if resp is None or resp.status_code != 200:
+            raise TelegramError("downloadFile", None if resp is None else resp.status_code,
+                                "download falhou")
+        if len(resp.content) > max_bytes:
+            raise TelegramError("downloadFile", 413, "arquivo grande demais")
+        return resp.content
+
     def get_updates(self, offset: int | None, timeout: int = 25) -> list[dict]:
         payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ALLOWED_UPDATES}
         if offset is not None:

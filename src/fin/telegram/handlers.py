@@ -10,7 +10,7 @@ import sqlite3
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 
-from fin import queries
+from fin import queries, stt
 from fin.calc import goalproj, installments
 from fin.cli import _MONTH_RE
 from fin.chat import proposals
@@ -43,7 +43,8 @@ AJUDA = (
     "/cartoes - cartões de cada conta de cartão (para marcar um adicional como não seu)\n"
     "/mercado - CDI, Selic, IPCA, Focus e Tesouro, com a data de cada fonte\n"
     "/status - saúde das conexões\n"
-    "/ajuda - esta lista"
+    "/ajuda - esta lista\n"
+    "Você também pode mandar um áudio com a pergunta."
 )
 LIVRE = "Ainda não converso livremente (vem na próxima etapa). Comandos: /ajuda"
 
@@ -299,9 +300,45 @@ def _free_text(conn: sqlite3.Connection, client, chat_id: int, ai, text: str, to
     _send_chart(client, chat_id, reply.chart)
 
 
+def _audio(conn: sqlite3.Connection, client, chat_id: int, ai, transcriber, media: dict,
+           today: date, now_utc: datetime, commit: Callable[[], None]) -> None:
+    """Áudio: transcreve no PC, mostra o que entendeu e segue como pergunta digitada."""
+    if ai is None:
+        client.send_message(chat_id, LIVRE)
+        return
+    if transcriber is None:
+        client.send_message(chat_id, "Ainda não ouço áudio: falta instalar o modelo no PC "
+                                     "(uv run python -m fin audio --instalar) e reiniciar o bot.")
+        return
+    if ((media.get("duration") or 0) > stt.MAX_SECONDS
+            or (media.get("file_size") or 0) > stt.MAX_BYTES):
+        client.send_message(chat_id, f"Áudio longo demais (máximo {stt.MAX_SECONDS // 60} minutos).")
+        return
+    try:
+        client.send_chat_action(chat_id, "typing")
+    except TelegramError:
+        pass
+    try:
+        data = client.download_file(media["file_id"], stt.MAX_BYTES)
+        text = transcriber.transcribe(data).strip()
+    except TelegramError as err:
+        log.warning("download de áudio falhou (status=%s)", err.status)
+        client.send_message(chat_id, "Não consegui baixar o áudio. Pode mandar de novo?")
+        return
+    except stt.SttError as err:
+        client.send_message(chat_id, str(err))
+        return
+    if not text:
+        client.send_message(chat_id, "Não ouvi nada no áudio. Pode repetir ou escrever?")
+        return
+    for part in split_text(f"🎤 Entendi: «{text}»"):  # para você conferir números e nomes
+        client.send_message(chat_id, part)
+    _free_text(conn, client, chat_id, ai, text, today, now_utc, commit)
+
+
 def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
                   today: date, now_utc: datetime,
-                  commit: Callable[[], None] = _no_commit, ai=None) -> None:
+                  commit: Callable[[], None] = _no_commit, ai=None, transcriber=None) -> None:
     """Trata uma atualização; só o chat autorizado é atendido, o resto é ignorado.
 
     `commit` (o laço do bot passa conn.commit) é chamado depois de gravar o silêncio e antes
@@ -311,6 +348,10 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
     message = update.get("message")
     if message is not None:
         if message.get("chat", {}).get("id") != chat_id:
+            return
+        media = message.get("voice") or message.get("audio")
+        if media is not None:
+            _audio(conn, client, chat_id, ai, transcriber, media, today, now_utc, commit)
             return
         text = message.get("text")
         if not text or not text.strip():

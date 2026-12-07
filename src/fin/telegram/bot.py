@@ -44,7 +44,7 @@ def _write_offset(conn, offset: int) -> None:
 
 def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
                   cfg: VigiaConfig = VigiaConfig(), poll_timeout: int = 25, ai=None,
-                  market=None) -> None:
+                  market=None, transcriber=None) -> None:
     """Uma rodada: busca updates, trata cada um, avança o offset e entrega a outbox.
 
     Update com erro inesperado é descartado (rollback) e pulado: o offset avança mesmo assim,
@@ -65,7 +65,8 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
     for update in updates:
         update_id = update["update_id"]
         try:
-            handle_update(conn, client, chat_id, update, today, now_utc, conn.commit, ai=ai)
+            handle_update(conn, client, chat_id, update, today, now_utc, conn.commit, ai=ai,
+                          transcriber=transcriber)
         except Exception as exc:  # noqa: BLE001 - log só com tipo e id, nunca o conteúdo
             conn.rollback()
             log.error("update %s descartado: %s", update_id, type(exc).__name__)
@@ -77,12 +78,15 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
     conn.commit()
     report_service.deliver(conn, client, chat_id, now_utc, conn.commit, cfg)  # fechamento mensal
     conn.commit()
+    if transcriber is not None:
+        transcriber.release_if_idle()  # o modelo de áudio não fica na memória à toa
 
 
 def run_bot(settings: TelegramSettings, client=None,
             clock: Callable[[], datetime] = _utc_now,
             sleep: Callable[[float], None] = time.sleep,
-            max_iterations: int | None = None, ai=None, market=None) -> None:
+            max_iterations: int | None = None, ai=None, market=None,
+            transcriber=None) -> None:
     """Laço infinito (ou `max_iterations` rodadas).
 
     Qualquer erro de uma rodada (API do Telegram, SQLite travado pelo sync, inesperado) vira
@@ -104,7 +108,8 @@ def run_bot(settings: TelegramSettings, client=None,
                 if not migrated:
                     migrate(conn)
                     migrated = True
-                bot_iteration(conn, client, settings.chat_id, clock(), ai=ai, market=market)
+                bot_iteration(conn, client, settings.chat_id, clock(), ai=ai, market=market,
+                              transcriber=transcriber)
             except TelegramError as err:  # o texto do TelegramError não tem token
                 wait = err.retry_after or backoff
                 log.error("erro do Telegram (%s); nova tentativa em %ss", err, wait)
