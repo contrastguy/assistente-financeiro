@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from fin.market import bcb, refresh, store, tesouro
+from tests.test_market_b3 import cotahist, line
 
 TODAY = date(2026, 12, 2)
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
@@ -68,6 +69,7 @@ def test_parse_tesouro_latest_base_only_and_decimal_comma():
 
 
 class Http:
+    # o COTAHIST falso vem de test_market_b3
     def __init__(self, fail=()):
         self.calls, self.fail = [], set(fail)
 
@@ -76,6 +78,8 @@ class Http:
         for key in self.fail:
             if key in url:
                 raise OSError("rede")
+        if "COTAHIST" in url:
+            return cotahist(line("BOVA11", 16755))
         if "olinda" in url:
             return (FOCUS if "'Selic'" in url else FOCUS.replace("Selic", "IPCA")).encode()
         if "tesourotransparente" in url:
@@ -85,7 +89,7 @@ class Http:
 
 def test_refresh_fills_cache_and_snapshot(conn):
     report = refresh.refresh(conn, NOW, TODAY, Http())
-    assert report == {"sgs": "ok", "focus": "ok", "tesouro": "ok"}
+    assert report == {"sgs": "ok", "focus": "ok", "tesouro": "ok", "b3": "ok"}
     snap = store.load_snapshot(conn, TODAY)
     assert snap.cdi_aa == store.Point("2026-12-01", 13.65)
     assert snap.tr_month == store.Point("2026-12-01", 0.1705)
@@ -99,11 +103,11 @@ def test_refresh_skips_fresh_sources_and_retries_failures_later(conn):
     assert refresh.refresh(conn, NOW, TODAY, http)["focus"] == "falhou (OSError)"
     n = len(http.calls)
     again = refresh.refresh(conn, NOW + timedelta(minutes=30), TODAY, http)
-    assert again == {"sgs": "em dia", "focus": "em dia", "tesouro": "em dia"} and len(http.calls) == n
+    assert again == {"sgs": "em dia", "focus": "em dia", "tesouro": "em dia", "b3": "em dia"} and len(http.calls) == n
     later = refresh.refresh(conn, NOW + timedelta(hours=2), TODAY, Http())
     assert later["focus"] == "ok" and later["sgs"] == "em dia"
     # 21 h depois tudo é buscado de novo
-    assert set(refresh.due_sources(conn, NOW + timedelta(hours=23))) == {"sgs", "tesouro", "focus"}
+    assert set(refresh.due_sources(conn, NOW + timedelta(hours=23))) == {"sgs", "tesouro", "focus", "b3"}
 
 
 def test_refresh_failure_keeps_old_cache(conn):

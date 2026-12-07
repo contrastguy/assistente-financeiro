@@ -12,13 +12,13 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
-from fin.market import bcb, store, tesouro
+from fin.market import b3, bcb, store, tesouro
 
 log = logging.getLogger("fin.market")
 
 MAX_AGE = timedelta(hours=20)      # fonte ok mais nova que isso não é buscada de novo
 RETRY_AFTER = timedelta(hours=1)   # fonte que falhou só é tentada de novo depois disso
-SOURCES = ("sgs", "focus", "tesouro")
+SOURCES = ("sgs", "focus", "tesouro", "b3")
 
 
 def httpx_get(url: str) -> bytes:
@@ -60,8 +60,10 @@ def refresh(conn: sqlite3.Connection, now_utc: datetime, today: date,
                 fetched[source] = {name: bcb.fetch_sgs(http, name, today) for name in bcb.SGS_SERIES}
             elif source == "focus":
                 fetched[source] = bcb.fetch_focus(http, today)
-            else:
+            elif source == "tesouro":
                 fetched[source] = tesouro.fetch(http)
+            else:
+                fetched[source] = b3.fetch(http, today)
             if not fetched[source] or (source == "sgs" and not all(fetched[source].values())):
                 raise ValueError("sem dados")
         except Exception as err:  # noqa: BLE001 - qualquer falha de fonte vira registro, não queda
@@ -76,8 +78,10 @@ def refresh(conn: sqlite3.Connection, now_utc: datetime, today: date,
                 store.save_sgs(conn, name, points, stamp)
         elif source == "focus":
             store.save_focus(conn, data, stamp)
-        else:
+        elif source == "tesouro":
             store.save_tesouro(conn, data, stamp)
+        else:
+            store.save_quotes(conn, data, stamp)
         store.record_attempt(conn, source, stamp, True)
         report[source] = "ok"
     return report

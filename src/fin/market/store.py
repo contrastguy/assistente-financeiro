@@ -5,6 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date
 
+from fin.market.b3 import Quote
 from fin.market.bcb import FocusPoint, SgsPoint
 from fin.market.tesouro import TesouroRow
 
@@ -59,6 +60,19 @@ def save_tesouro(conn: sqlite3.Connection, rows: list[TesouroRow], fetched_at: s
         " buy_pu, sell_pu, fetched_at) VALUES (?,?,?,?,?,?,?,?)",
         [(r.kind, r.maturity, r.base_date, r.buy_rate, r.sell_rate, r.buy_pu, r.sell_pu,
           fetched_at) for r in rows])
+
+
+def save_quotes(conn: sqlite3.Connection, quotes: list[Quote], fetched_at: str) -> None:
+    conn.executemany(
+        "INSERT INTO market_quotes(ticker, date, close_cents, fetched_at) VALUES (?,?,?,?)"
+        " ON CONFLICT(ticker) DO UPDATE SET date=excluded.date, close_cents=excluded.close_cents,"
+        " fetched_at=excluded.fetched_at WHERE excluded.date >= market_quotes.date",
+        [(q.ticker, q.date, q.close_cents, fetched_at) for q in quotes])
+
+
+def quotes(conn: sqlite3.Connection) -> dict[str, Quote]:
+    return {r["ticker"]: Quote(r["ticker"], r["date"], r["close_cents"])
+            for r in conn.execute("SELECT * FROM market_quotes ORDER BY ticker")}
 
 
 def record_attempt(conn: sqlite3.Connection, source: str, now_iso: str, ok: bool,
