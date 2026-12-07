@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from fin.fmt import format_brl
+from fin.invest import plan as invest_plan
 from fin.vigia.config import VigiaConfig
 from fin.vigia.rules import ALL_RULES, Candidate, recurrences
 
@@ -102,6 +103,8 @@ def _process_new(conn: sqlite3.Connection, c: Candidate, now_utc: datetime,
 def run_vigia(conn: sqlite3.Connection, now_utc: datetime,
               cfg: VigiaConfig = VigiaConfig()) -> VigiaReport:
     today = now_utc.astimezone(_TZ).date()
+    for text in invest_plan.verify(conn, now_utc):  # compras marcadas como feitas (E7)
+        _enqueue(conn, text, None, schedule_time(now_utc, "immediate", cfg), now_utc, "immediate")
     first = conn.execute("SELECT 1 FROM app_state WHERE key = ?",
                          (_BASELINE_KEY,)).fetchone() is None
     report = VigiaReport(baseline=first, new=0, queued=0, digest=0, suppressed=0)

@@ -18,6 +18,9 @@ from datetime import date, datetime, timedelta, timezone
 
 from fin import queries
 from fin.chat.mask import clean_description
+from fin.invest import allocation
+from fin.invest import plan as invest_plan
+from fin.invest import profile as invest_profile
 from fin.calc import installments
 from fin.fmt import format_brl
 from fin.market import report as market_report
@@ -44,7 +47,7 @@ SYSTEM_PROMPT = (
     "se o usuário corrigir a categoria de uma compra, proponha add_category_rule com o trecho ESTÁVEL do "
     "estabelecimento (sem números de pedido, parcela ou data), para valer a todas as compras dele (a regra mais específica vence; se o resumo disser que algumas "
     "ficam por outra regra, ofereça um trecho mais específico); "
-    "o bot mostra o resumo e pede a confirmação com botões. Não recomende comprar ativos. "
+    "o bot mostra o resumo e pede a confirmação com botões. INVESTIMENTOS: você não escolhe onde aplicar; carteira e aportes saem das regras do código; para isso mande o usuário a /perfil, /carteira ou /investir <valor>. Pode explicar o bloco CARTEIRA SUGERIDA, sem acrescentar produtos, ativos ou percentuais seus. "
     "METAS: para criar, alterar ou remover uma meta devolva `proposal` set_goal/remove_goal (valor em "
     "centavos, prazo AAAA-MM ou null, aporte mensal ou null, prioridade 1 = primeira a ser preenchida, "
     "contas pelo nome em SALDOS); se faltar valor, prazo ou contas, pergunte em `reply` em vez de "
@@ -240,6 +243,11 @@ def build_snapshot(conn: sqlite3.Connection, today: date, now_utc: datetime | No
             f" {format_brl(g.monthly_cents) if g.monthly_cents is not None else 'não definido'},"
             f" prioridade {g.priority}, contas: {', '.join(names.get(a, '?') for a in g.account_ids)}"
             for g in goals))
+    profile = invest_profile.current(conn)
+    if profile is not None:
+        parts.append(f"CARTEIRA SUGERIDA (regras do código; perfil {profile.level},"
+                     f" {profile.score}/15): " + invest_plan.target_line(
+                         allocation.target(profile.level, profile.horizon)))
     parts.append("PARCELAS EM ANDAMENTO:\n" + installments.render(installments.active(conn, today), today))
     cards = _cards_block(conn, today)
     if cards:

@@ -24,6 +24,7 @@ from fin.organizer import watch
 from fin.organizer.budget import budget_status
 from fin.report import closing as report_closing
 from fin.report import service as report_service
+from fin.telegram import invest as telegram_invest
 from fin.telegram.client import TelegramError
 from fin.telegram.delivery import split_text
 from fin.vigia.rules import item_accounts_label
@@ -42,6 +43,9 @@ AJUDA = (
     "/parcelas - compras parceladas em andamento e o que já está comprometido\n"
     "/cartoes - cartões de cada conta de cartão (para marcar um adicional como não seu)\n"
     "/mercado - CDI, Selic, IPCA, Focus e Tesouro, com a data de cada fonte\n"
+    "/perfil - seu perfil de investidor (5 perguntas)\n"
+    "/carteira - carteira sugerida e o raio-X do que você tem\n"
+    "/investir 1000 - plano de onde aplicar; você aprova e compra\n"
     "/status - saúde das conexões\n"
     "/ajuda - esta lista\n"
     "Você também pode mandar um áudio com a pergunta."
@@ -357,6 +361,9 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if not text or not text.strip():
             return
         text = text.strip()
+        if text.startswith("/") and text.split()[0].split("@")[0].lower() in telegram_invest.COMMANDS:
+            telegram_invest.command(conn, client, chat_id, text, today, now_utc, commit)
+            return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/metas":
             client.send_message(chat_id, _metas(conn, today))
             _send_chart(client, chat_id, _goals_chart(conn, today))
@@ -379,6 +386,9 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if query.get("message", {}).get("chat", {}).get("id") != chat_id:
             return
         data = query.get("data") or ""
+        if data.startswith(("pf", "pl:")):
+            telegram_invest.callback(conn, client, chat_id, query, today, now_utc, commit)
+            return
         if data.startswith("sup:"):
             reply = _suppress(conn, data, now_utc)
             commit()

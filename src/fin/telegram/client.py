@@ -119,8 +119,11 @@ class TelegramClient:
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         self._call("sendChatAction", {"chat_id": chat_id, "action": action})
 
-    def edit_message_reply_markup(self, chat_id: int, message_id: int) -> None:
-        """Tira os botões de uma mensagem (teclado vazio)."""
+    def edit_message_reply_markup(self, chat_id: int, message_id: int,
+                                  buttons: list[list[tuple[str, str]]] | None = None) -> None:
+        """Troca os botões de uma mensagem (sem `buttons`, tira todos)."""
+        keyboard = [[{"text": t, "callback_data": d} for t, d in row] for row in buttons or []]
         self._call("editMessageReplyMarkup", {
-            "chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}})
+            "chat_id": chat_id, "message_id": message_id,
+            "reply_markup": {"inline_keyboard": keyboard}})
 

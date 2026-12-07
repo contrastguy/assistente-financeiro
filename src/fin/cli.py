@@ -386,6 +386,11 @@ def fechamento(
             done = service.auto_close(conn, ai, today, now, conn.commit)
             typer.echo(f"Fechamento de {done} guardado e enfileirado para o Telegram." if done
                        else "Nada a fechar (mês passado já fechado ou sem transações).")
+            if done:  # E7: plano de aportes do mês, só se o usuário ligou
+                from fin.telegram import invest as telegram_invest
+                if telegram_invest.monthly(conn, today, now):
+                    conn.commit()
+                    typer.echo("Plano de aportes do mês enfileirado.")
             return
         month = mes or closing_mod.prev_month(today.strftime("%Y-%m"))
         if not _MONTH_RE.fullmatch(month):
