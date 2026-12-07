@@ -123,3 +123,23 @@ def test_bot_iteration_delivers_the_automatic_closing(db):
     n = len(c.sent)
     bot_iteration(db, c, 7, NOW)
     assert len(c.sent) == n  # não repete
+
+
+NIGHT = datetime(2026, 12, 5, 2, 30, tzinfo=timezone.utc)  # 23:30 de 04/12 em Brasília
+MORNING = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)  # 07:00 de 05/12
+
+
+def test_bot_holds_the_overdue_closing_until_quiet_hours_end(db):
+    sv.auto_close(db, None, TODAY, NOW)
+    db.commit()
+    c = FakeClient()
+    bot_iteration(db, c, 7, NIGHT)
+    assert c.sent == []
+    bot_iteration(db, c, 7, MORNING)
+    assert "Fechamento de novembro/2026" in c.sent[0][1] and any(k == "photo" for k, _ in c.sent)
+
+
+def test_manual_command_answers_during_quiet_hours(db):
+    c = FakeClient([[msg("/fechamento 2026-11")]])
+    bot_iteration(db, c, 7, NIGHT)
+    assert "Fechamento de novembro/2026" in c.sent[0][1] and any(k == "photo" for k, _ in c.sent)

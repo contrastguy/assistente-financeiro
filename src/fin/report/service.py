@@ -20,7 +20,7 @@ from fin.report import analyst, closing
 from fin.report import charts as report_charts
 from fin.report.render import render
 from fin.telegram.client import TelegramError
-from fin.telegram.delivery import _transient, split_text
+from fin.telegram.delivery import _transient, is_quiet, split_text
 from fin.vigia.config import VigiaConfig
 from fin.vigia.runner import _iso, schedule_time
 
@@ -109,9 +109,12 @@ def auto_close(conn: sqlite3.Connection, ai, today: date, now_utc: datetime,
 
 
 def deliver(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime,
-            commit: Callable[[], None] = _no_commit) -> int:
-    """Envia os itens devidos, em ordem. Erro passageiro para a rodada (mantém a ordem); erro
+            commit: Callable[[], None] = _no_commit, cfg: VigiaConfig = VigiaConfig()) -> int:
+    """Envia os itens devidos, em ordem. No horário de silêncio nada sai, nem item atrasado (o
+    `not_before` pode ter passado com o PC desligado): espera o `quiet_end`. Erro passageiro para a rodada (mantém a ordem); erro
     permanente na 5ª tentativa tira só aquele item da fila. Devolve quantos saíram."""
+    if is_quiet(now_utc, cfg):
+        return 0
     due = conn.execute(
         "SELECT id, kind, body, png FROM report_items WHERE sent_at IS NULL AND not_before <= ?"
         " AND attempts < ? ORDER BY month, seq", (_iso(now_utc), _MAX_ATTEMPTS)).fetchall()

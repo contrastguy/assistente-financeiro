@@ -7,6 +7,7 @@ from fin.chat.claude_cli import AiResult, AiTimeout
 from fin.report import closing as cl
 from fin.report import service as sv
 from fin.telegram.client import TelegramError
+from fin.vigia.config import VigiaConfig
 from tests.factories import add_account, add_history, add_item, add_tx
 
 TODAY = date(2026, 12, 4)
@@ -121,6 +122,27 @@ def test_deliver_waits_for_not_before(db):
     client = FakeClient()
     assert sv.deliver(db, client, 1, datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc)) == 0
     assert sv.deliver(db, client, 1, NOW) >= 3
+
+
+def test_overdue_item_does_not_leave_during_quiet_hours(db):
+    """PC desligado de dia: o item já venceu, mas às 23:30 espera o fim do silêncio."""
+    sv.auto_close(db, None, TODAY, NOW)  # vence 07:00 de 04/12
+    client = FakeClient()
+    at = lambda day, hour, minute: datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+    assert sv.deliver(db, client, 1, at(5, 2, 30)) == 0   # 23:30 de 04/12
+    assert sv.deliver(db, client, 1, at(5, 9, 59)) == 0   # 06:59 de 05/12
+    assert client.sent == []
+    assert db.execute("SELECT count(*) FROM report_items WHERE attempts > 0 OR sent_at IS NOT NULL"
+                      ).fetchone()[0] == 0
+    assert sv.deliver(db, client, 1, at(5, 10, 0)) >= 3   # 07:00
+
+
+def test_deliver_follows_the_configured_quiet_hours(db):
+    sv.auto_close(db, None, TODAY, NOW)
+    cfg = VigiaConfig(quiet_start=20, quiet_end=9)
+    client = FakeClient()
+    assert sv.deliver(db, client, 1, NOW, cfg=cfg) == 0  # 07:00 ainda é silêncio nesta configuração
+    assert sv.deliver(db, client, 1, datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc), cfg=cfg) >= 3
 
 
 def test_transient_failure_keeps_order_and_resumes(db):

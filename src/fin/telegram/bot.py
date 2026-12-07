@@ -75,7 +75,7 @@ def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
     conn.commit()
     flush_outbox(conn, client, chat_id, now_utc, conn.commit)
     conn.commit()
-    report_service.deliver(conn, client, chat_id, now_utc, conn.commit)  # fechamento mensal
+    report_service.deliver(conn, client, chat_id, now_utc, conn.commit, cfg)  # fechamento mensal
     conn.commit()
 
 
