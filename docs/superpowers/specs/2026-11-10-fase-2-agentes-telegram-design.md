@@ -47,9 +47,17 @@ do SQLite ou de fonte citada.
 - Leitor de Gmail (estava na fase 2 do design geral): **adiado**. Servia a notas e
   informes de investimento, que Matheus hoje não tem. *(chamada minha)*
 - Painel PWA (fase 3) — continua depois.
-- Mover dinheiro, recomendar "compre X" — continua fora (design geral §3). O agente
-  explica, compara e simula; a decisão é de Matheus.
-- Integração com corretora (login, ordens) — continua fora.
+- Mover dinheiro — continua fora (design geral §3).
+- ~~Recomendar "compre X"~~ — **caiu em 07/12/2026 por decisão de Matheus** ("quero poder
+  investir e que você me indique uma carteira diversificada baseada no meu perfil, lá no
+  Telegram, e automatizar esse processo com a minha permissão"). O bot passa a sugerir carteira
+  e aportes, com regras em código (a IA só explica), premissas, data dos dados e o aviso
+  "sugestão automática para uso pessoal, não é recomendação de analista registrado na CVM".
+  Plano: [E7](../plans/2026-12-07-e7-carteira-plano.md).
+- Integração com corretora (login, ordens) — continua fora por limitação técnica: não há API de
+  ordens para pessoa física (APIs da B3 de Tesouro Direto, CDB e ordens são só entre empresas; o
+  Open Finance não inicia ordem de investimento). A execução é de Matheus, com checklist e
+  conferência pela Pluggy. *(pesquisa de 07/12/2026 repassada pelo orquestrador)*
 
 ## 4. Anti-objetivos (falha mesmo se funcionar)
 
@@ -186,7 +194,8 @@ fato nunca é avisado duas vezes.
   recomendar)*
 - `/metas` lista metas, progresso, aporte e data.
 - Fronteira da CVM (design geral §6.5): mostra números, premissas e fontes; não manda
-  comprar nada.
+  comprar nada. *(vale para `/metas`; a sugestão de carteira da E7 é a exceção
+  decidida em 07/12/2026, §3)*
 
 ### 6.7 Fechamento mensal (Relator + Analista)
 
