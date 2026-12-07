@@ -141,7 +141,7 @@ Mande uma mensagem de voz (ou um arquivo de áudio) com a pergunta. O bot respon
 
 - **A transcrição é feita no PC** (Whisper large-v3-turbo no ONNX Runtime, em CPU). O áudio não vai para nenhum outro serviço; o texto entendido vai para a IA com o mesmo mascaramento de uma mensagem digitada. O arquivo de áudio é apagado depois de lido.
 - **Limites:** 3 minutos por áudio. Leva cerca de 10 a 15 s por trecho de 30 s; enquanto transcreve, o bot não atende outra coisa. O modelo ocupa ~2,5 GB de memória e é solto após 5 minutos sem áudio.
-- **Instalar (uma vez, ~1 GB):** `uv run python -m fin audio --instalar` e depois `pwsh scriptsestart-bot.ps1`. Sem o modelo o resto do bot funciona igual e ele avisa que ainda não ouve áudio. O bot nunca baixa nada sozinho.
+- **Instalar (uma vez, ~1 GB):** `uv run python -m fin audio --instalar` e depois `pwsh scripts\restart-bot.ps1`. Sem o modelo o resto do bot funciona igual e ele avisa que ainda não ouve áudio. O bot nunca baixa nada sozinho.
 - **Testar sem o Telegram:** `uv run python -m fin audio caminho\doudio.ogg`.
 - **Precisa do ffmpeg** (`winget install Gyan.FFmpeg`).
 - O motor mais comum (faster-whisper) é bloqueado pelo Smart App Control neste PC; o ONNX Runtime é assinado pela Microsoft e roda sem mexer na proteção.
