@@ -273,3 +273,56 @@ def test_vanished_investment_is_not_counted(db):
     investment(db, "ETF", "ETF", "velho", 400_000, code="BOVA11", day="2026-11-01")
     investment(db, "FIXED_INCOME", "CDB", "novo", 100_000, day="2026-12-07")
     assert PF.holdings(db) == {"pos": 100_000}
+
+
+# --- sobras e dinheiro já aplicado ---
+
+def test_leftover_in_cdb_counts_as_post_fixed_so_the_risk_classes_catch_up(db):
+    plan = PL.build(db, 100_000, TODAY)
+    cdb = next(l for l in plan.lines if l.product.startswith("CDB"))
+    assert set(cdb.parts) == {"pos"}
+    assert any("BOVA11" in n for n in plan.notes)
+
+
+def test_bank_lines_come_before_the_broker_ones(db):
+    plan = PL.build(db, 500_000, TODAY)
+    order = [l.institution == "Bradesco" for l in plan.lines]
+    assert order == sorted(order, reverse=True) and True in order and False in order
+
+
+def mark_all_done(db, amount):
+    pid = saved(db, amount)
+    PL.approve(db, pid, NOW)
+    for row in PL.items(db, pid):
+        PL.mark_done(db, row["id"], NOW)
+
+
+def test_reserve_invested_in_cdb_is_not_asked_again(conn):
+    acc = household(conn, liquid_cents=1_790_000, monthly_cost=300_000)  # faltam R$ 100
+    market(conn)
+    with_profile(conn)
+    mark_all_done(conn, 10_000)  # abaixo da fração do Selic: vai tudo para o CDB
+    conn.execute("UPDATE accounts SET balance_cents = 1780000 WHERE id = ?", (acc,))
+    assert PL.situation(conn, TODAY).reserve.gap_cents == 10_000  # ainda não visto, mas feito
+    investment(conn, "FIXED_INCOME", "CDB", "CDB Bradesco", 10_000)
+    assert len(PL.verify(conn, NOW + timedelta(days=1))) == 1
+    assert PL.situation(conn, TODAY).reserve.gap_cents == 10_000  # só o que saiu da conta
+    assert PL.situation(conn, TODAY).held.get("pos", 0) == 0
+
+
+def test_goal_money_already_invested_lowers_what_is_asked(db):
+    empty = add_account(db, "Poupança carro", subtype="SAVINGS_ACCOUNT")
+    G.upsert(db, "Carro", 3_000_000, "2027-10", None, 1, [empty], NOW)
+    mark_all_done(db, 300_000)
+    assert PL.situation(db, TODAY).goals == [("Carro", 270_000)]  # (30 mil - 3 mil) / 10
+
+
+def test_a_prefixed_cdb_does_not_cover_the_reserve(conn):
+    household(conn, liquid_cents=1_790_000, monthly_cost=300_000)
+    market(conn)
+    with_profile(conn)
+    mark_all_done(conn, 10_000)
+    investment(conn, "FIXED_INCOME", "CDB", "CDB Prefixado Bradesco", 10_000)
+    PL.verify(conn, NOW + timedelta(days=1))
+    s = PL.situation(conn, TODAY)
+    assert (s.reserve.gap_cents, s.held) == (10_000, {"pre": 10_000})

@@ -14,7 +14,7 @@ from fin.market.b3 import Quote
 from fin.market.tesouro import TesouroRow
 
 BANK = "Bradesco"
-BROKER = "corretora (Ágora, do Bradesco, ou a que você escolher)"
+BROKER = "Corretora (Ágora, do Bradesco, ou a que você escolher)"
 ETFS = {"acoes": ("BOVA11", "índice Ibovespa"),
         "exterior": ("ACWI11", "ações de vários países, índice MSCI ACWI"),
         "fii": ("XFIX11", "cesta de fundos imobiliários, índice IFIX")}
@@ -145,6 +145,13 @@ def build(amounts: Mapping[str, int], rows: Sequence[TesouroRow], quotes: Mappin
             {"kind": "treasury", "word": row.kind.split()[-1].rstrip("+").lower(),
              "year": int(year)}))
     if rest:
-        lines.append(Line(CDB_NAME, BANK, sum(rest.values()), None, _CDB_CRITERIA, dict(rest),
+        # dinheiro em CDB é pós-fixado: assim as classes que ficaram sem comprar continuam
+        # "abaixo do alvo" e os próximos aportes compensam
+        parts = {}
+        for key, value in rest.items():
+            dest = key if key == "reserva" or key.startswith("meta:") else "pos"
+            parts[dest] = parts.get(dest, 0) + value
+        lines.append(Line(CDB_NAME, BANK, sum(rest.values()), None, _CDB_CRITERIA, parts,
                           {"kind": "cdb"}))
+    lines.sort(key=lambda line: line.institution != BANK)  # ordem do checklist
     return lines, notes

@@ -146,3 +146,50 @@ Mande uma mensagem de voz (ou um arquivo de áudio) com a pergunta. O bot respon
 - **Precisa do ffmpeg** (`winget install Gyan.FFmpeg`).
 - O motor mais comum (faster-whisper) é bloqueado pelo Smart App Control neste PC; o ONNX Runtime é assinado pela Microsoft e roda sem mexer na proteção.
 
+## 11. Investimentos
+
+O bot sugere, você decide e **você compra**. Ele não faz ordens, não entra em banco nem corretora e não automatiza site nenhum: não achei API de ordens para pessoa física.
+
+- **`/perfil`:** 5 perguntas com botões (prazo, objetivo, reação a uma queda, experiência, necessidade do dinheiro). O resultado (conservador, moderado ou arrojado, nota de 0 a 15) só é gravado no **Salvar perfil**. Dá para refazer quando quiser.
+- **`/carteira`:** o alvo do seu perfil, a situação da reserva e, quando a Pluggy trouxer investimentos, o raio-X (por classe contra o alvo, emissor, vencimento, ganho e limite do FGC).
+- **`/investir 1000`:** quanto aplicar em cada produto. A ordem é: reserva de 6 meses, depois metas com prazo de até 2 anos, depois a carteira de longo prazo, cobrindo o que está mais abaixo do alvo. Nunca manda vender. **Aprovar plano** grava e abre o checklist; **Ajustar** tira uma classe (vai para o pós-fixado); **Cancelar** descarta. Plano não aprovado vence em 7 dias.
+- **Checklist:** um passo por produto, separado por instituição, com um botão **Feito**. `/investir` sem valor reabre o que falta. Depois da coleta, o Vigia avisa quando a compra aparece; se não aparecer em 7 dias, avisa uma vez. Compra em outra corretora só é conferida se ela for conectada no Meu Pluggy.
+- **Envio mensal:** `/investir auto 500` (confirme no botão) manda o plano depois do fechamento do mês; `/investir auto off` desliga. Você continua aprovando cada plano.
+
+### Alvo de longo prazo por perfil
+
+| Classe | Conservador | Moderado | Arrojado |
+|---|---|---|---|
+| Pós-fixado | 60% | 35% | 15% |
+| IPCA+ | 30% | 30% | 25% |
+| Prefixado | 10% | 10% | 5% |
+| Fundos imobiliários | 0% | 10% | 15% |
+| Ações Brasil | 0% | 10% | 25% |
+| Exterior | 0% | 5% | 15% |
+
+Prazo de menos de 2 anos: tudo pós-fixado. De 2 a 5 anos: no máximo 20% de risco (fundos imobiliários, ações e exterior). Os percentuais são uma escolha de projeto, não uma norma: mude em `src/fin/invest/allocation.py` se quiser outros. A IA só explica; quem calcula é o código.
+
+### De onde vêm os produtos
+
+- **Tesouro Direto:** título e taxa do Tesouro Transparente, sem juros semestrais. O arquivo não diz quais títulos estão à venda; se o vencimento não aparecer no app, use o mais próximo.
+- **ETFs:** BOVA11 (Ibovespa), ACWI11 (ações de vários países) e XFIX11 (fundos imobiliários), com o fechamento do arquivo diário público da B3. O preço na hora da compra é outro.
+- **CDB/LCI/LCA:** o bot dá o critério (percentual do CDI e FGC), não um produto.
+- Sobra que não compra uma cota ou uma fração de título vai para o CDB, e os próximos aportes compensam.
+
+Toda sugestão sai com as premissas, a data dos dados e o aviso: **sugestão automática para uso pessoal, não é recomendação de analista registrado na CVM.**
+
+### Automatizar de verdade: investimento programado
+
+Para o dinheiro ser aplicado sozinho todo mês, o caminho é o agendamento do próprio Tesouro Direto ou do banco (o bot não configura isso):
+
+- **Tesouro Direto, aplicação programada:** no resumo da compra, escolha o agendamento mensal. O dinheiro precisa estar disponível na data, e dá para alterar até a véspera ([InfoMoney](https://www.infomoney.com.br/onde-investir/saiba-como-programar-aplicacoes-automaticas-no-tesouro-direto-para-todos-os-meses/)).
+- **Tesouro Direto, reinvestimento programado:** no menu de reinvestimento, o valor de um título que vence é aplicado de novo ([Bora Investir, da B3](https://borainvestir.b3.com.br/tipos-de-investimentos/renda-fixa/tesouro-direto/seu-titulo-esta-para-vencer-saiba-como-programar-o-reinvestimento-automatico/)).
+- **CDB no banco:** veja no app do Bradesco se há aplicação programada; não confirmei.
+
+Essas fontes são secundárias e os menus mudam de uma instituição para outra. Um agendamento fixo não segue o plano do mês: confira de vez em quando com `/carteira`.
+
+### Fora desta entrega
+
+Rentabilidade contra índices (TWR/XIRR), apoio ao imposto de renda, ações e fundos imobiliários individuais, fundos, previdência, cripto e venda para rebalancear. O progresso das metas conta o saldo das contas escolhidas; o que um plano aplicou para uma meta é descontado do pedido mensal, mas não aparece na barra de `/metas`.
+
+**Atualização do banco:** a primeira execução do código novo cria 4 tabelas, depois de copiar o banco para `data\fin.db.bak-pre-e7-carteira-<data>-<pid>`.

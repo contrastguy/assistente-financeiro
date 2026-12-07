@@ -70,10 +70,16 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def _done_not_seen(conn: sqlite3.Connection) -> dict[str, int]:
-    """Compras que o usuário disse ter feito e a Pluggy ainda não mostrou: destino -> centavos."""
+def _bought(conn: sqlite3.Connection, statuses: tuple[str, ...],
+            kind: str | None = None) -> dict[str, int]:
+    """O que foi comprado pelos planos, por destino: 'done' = o usuário disse que fez e a Pluggy
+    ainda não mostrou; 'verified' = já apareceu."""
     out: dict[str, int] = {}
-    for r in conn.execute("SELECT parts_json FROM invest_items WHERE status = 'done'"):
+    marks = ",".join("?" * len(statuses))
+    for r in conn.execute("SELECT parts_json, match_json FROM invest_items"
+                          f" WHERE status IN ({marks})", statuses):
+        if kind and json.loads(r["match_json"])["kind"] != kind:
+            continue
         for dest, cents in json.loads(r["parts_json"]).items():
             out[dest] = out.get(dest, 0) + cents
     return out
@@ -83,16 +89,18 @@ def situation(conn: sqlite3.Connection, today: date) -> Situation:
     progress = G.progress(conn, today)
     goals: list[tuple[str, int]] = []
     earmarked = 0
+    invested = _bought(conn, ("done", "verified"))
     for g in G.list_goals(conn):
         saved = progress[g.id].saved_cents
         earmarked += saved
         if g.deadline is None:
             continue
         months = G.deadline_months(g.deadline, today)
-        if months <= A.SHORT_GOAL_MONTHS and saved < g.target_cents:
-            goals.append((g.name, math.ceil((g.target_cents - saved) / max(months, 1))))
+        left = g.target_cents - saved - invested.get(f"meta:{g.name}", 0)
+        if months <= A.SHORT_GOAL_MONTHS and left > 0:
+            goals.append((g.name, math.ceil(left / max(months, 1))))
     held = PF.holdings(conn)
-    pending = _done_not_seen(conn)
+    pending = _bought(conn, ("done",))
     for dest, cents in pending.items():
         if dest in A.CLASSES:
             held[dest] = held.get(dest, 0) + cents
@@ -101,14 +109,19 @@ def situation(conn: sqlite3.Connection, today: date) -> Situation:
         return Situation(None, goals, held, 0)
     target = e.target_months * e.cost_cents
     cash = max(e.liquid_cents - earmarked, 0)
-    missing = max(target - cash, 0)  # o que a conta não cobre pode estar em Tesouro Selic
-    selic = sum(x["balance_cents"] for x in PF.assets(conn) if PF.is_selic(x))
-    from_selic = min(selic, missing)
-    if from_selic:  # o Selic que cobre a reserva não conta como carteira de longo prazo
-        held["pos"] -= from_selic
-        if not held["pos"]:
+    missing = max(target - cash, 0)  # o que a conta não cobre pode estar aplicado com liquidez
+    rows = PF.assets(conn)
+    selic = sum(x["balance_cents"] for x in rows if PF.is_selic(x))
+    cdb = sum(x["balance_cents"] for x in rows
+              if x["subtype"] == "CDB" and PF.classify(x) == "pos")
+    # CDB só conta como reserva se foi comprado para isso por um plano
+    liquid = selic + min(_bought(conn, ("verified",), "cdb").get("reserva", 0), cdb)
+    covered = min(liquid, missing)
+    if covered:  # o que cobre a reserva não conta como carteira de longo prazo
+        held["pos"] -= covered
+        if held["pos"] <= 0:
             del held["pos"]
-    gap = max(missing - from_selic - pending.get("reserva", 0), 0)
+    gap = max(missing - covered - pending.get("reserva", 0), 0)
     return Situation(Reserve(target, target - gap if missing else cash, gap, e.target_months),
                      goals, held, max(cash - target, 0))
 
@@ -170,8 +183,9 @@ def render(plan: Plan) -> str:
     tesouro_date, b3_date = plan.data_dates
     old = [d for d in (tesouro_date, b3_date)
            if d and (plan.today - date.fromisoformat(d)).days > STALE_DAYS]
-    lines += ["", "Premissas: o aporte cobre o que está abaixo do alvo, sem vender nada; Tesouro e"
-                  " CDB pagam IR e o rendimento não é garantido nos ETFs.",
+    lines += ["", "Premissas: o aporte cobre o que está abaixo do alvo, sem vender nada; sobras de"
+                  " frações e cotas vão para o CDB. Tesouro e CDB pagam IR; ETFs oscilam, podem dar"
+                  " perda, não têm FGC e a corretora pode cobrar taxa.",
               f"Dados: Tesouro de {br_date(tesouro_date) if tesouro_date else '—'},"
               f" B3 de {br_date(b3_date) if b3_date else '—'}."
               + (" ⚠ Dados desatualizados: confira o preço antes." if old else "")]
