@@ -145,6 +145,16 @@ def deliver(conn: sqlite3.Connection, client, chat_id: int, now_utc: datetime,
     return sent
 
 
+def _drop_queued(conn: sqlite3.Connection, month: str, seq: int, now_utc: datetime,
+                 commit: Callable[[], None]) -> None:
+    """O `/fechamento` acabou de entregar este item: sai da fila automática para não chegar 2x.
+    Mesma convenção da outbox: `sent_at` preenchido e o motivo em `last_error`."""
+    conn.execute("UPDATE report_items SET sent_at = ?, png = NULL, last_error = ?"
+                 " WHERE month = ? AND seq = ? AND sent_at IS NULL",
+                 (_iso(now_utc), "cancelado: respondido pelo /fechamento", month, seq))
+    commit()
+
+
 class ReportError(Exception):
     """Pedido de fechamento que não dá para atender; a mensagem vai ao usuário."""
 
@@ -153,7 +163,8 @@ def send_now(conn: sqlite3.Connection, client, chat_id: int, ai, month: str, tod
              now_utc: datetime, commit: Callable[[], None] = _no_commit, redo: bool = False,
              cfg: VigiaConfig = VigiaConfig()) -> Built:
     """`/fechamento`: guardado → reenvia sem IA; mês fechado novo → gera, guarda e envia; mês atual
-    → parcial, sem guardar. Manda texto e gráficos direto no chat."""
+    → parcial, sem guardar. Manda texto e gráficos direto no chat; o que saiu por aqui deixa de
+    estar na fila automática do mês (o que falhou continua nela)."""
     current = today.strftime("%Y-%m")
     if month > current:
         raise ReportError("Esse mês ainda não começou.")
@@ -167,9 +178,12 @@ def send_now(conn: sqlite3.Connection, client, chat_id: int, ai, month: str, tod
             commit()
     for part in split_text(built.text):
         client.send_message(chat_id, part)
-    for caption, png in built.charts():
+    _drop_queued(conn, month, 0, now_utc, commit)
+    for seq, (caption, png) in enumerate(built.charts(), 1):
         try:
             client.send_photo(chat_id, png, caption)
         except TelegramError as err:
             log.warning("envio do gráfico do fechamento falhou (status=%s)", err.status)
+            continue
+        _drop_queued(conn, month, seq, now_utc, commit)
     return built

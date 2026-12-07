@@ -218,3 +218,62 @@ def test_charts_failure_does_not_lose_the_text(db):
     client = FakeClient(fail_on=lambda what, n: what == "photo", status=400)
     sv.send_now(db, client, 1, None, "2026-11", TODAY, NOW)
     assert client.sent[0][0] == "text"
+
+
+# --- /fechamento com o fechamento automático ainda na fila ---
+
+NIGHT = datetime(2026, 12, 5, 2, 30, tzinfo=timezone.utc)    # 23:30 de 04/12
+MORNING = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)  # 07:00 de 05/12
+
+
+def _queued(db):
+    return [r[0] for r in db.execute("SELECT seq FROM report_items WHERE sent_at IS NULL ORDER BY seq")]
+
+
+def test_command_takes_the_queued_closing_out_of_the_queue(db):
+    sv.auto_close(db, None, TODAY, NOW)
+    client = FakeClient()
+    sv.send_now(db, client, 1, None, "2026-11", TODAY, NIGHT)
+    assert _queued(db) == []
+    assert db.execute("SELECT count(*) FROM report_items WHERE png IS NOT NULL OR"
+                      " last_error NOT LIKE 'cancelado%' OR last_error IS NULL").fetchone()[0] == 0
+    n = len(client.sent)
+    assert sv.deliver(db, client, 1, MORNING) == 0 and len(client.sent) == n
+
+
+def test_command_for_another_month_keeps_the_queue(db):
+    sv.auto_close(db, None, TODAY, NOW)
+    before = _queued(db)
+    sv.send_now(db, FakeClient(), 1, None, "2026-10", TODAY, NIGHT)
+    assert _queued(db) == before
+
+
+def test_command_that_fails_to_send_the_text_keeps_the_queue(db):
+    sv.auto_close(db, None, TODAY, NOW)
+    before = _queued(db)
+
+    class Down(FakeClient):
+        def send_message(self, chat_id, text, buttons=None):
+            raise TelegramError("sendMessage", 500, "boom")
+
+    with pytest.raises(TelegramError):
+        sv.send_now(db, Down(), 1, None, "2026-11", TODAY, NIGHT)
+    assert _queued(db) == before
+
+
+def test_chart_that_failed_in_the_command_still_arrives_later(db):
+    sv.auto_close(db, None, TODAY, NOW)
+
+    class NoFirstPhoto(FakeClient):
+        failed = False
+
+        def send_photo(self, chat_id, png, caption=None):
+            if not self.failed:
+                self.failed = True
+                raise TelegramError("sendPhoto", 500, "boom")
+            return super().send_photo(chat_id, png, caption)
+
+    sv.send_now(db, NoFirstPhoto(), 1, None, "2026-11", TODAY, NIGHT)
+    assert _queued(db) == [1]
+    client = FakeClient()
+    assert sv.deliver(db, client, 1, MORNING) == 1 and client.sent[0][0] == "photo"
