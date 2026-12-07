@@ -96,6 +96,8 @@ def _add_outbox_urgency(conn: sqlite3.Connection) -> None:
 def migrate(conn: sqlite3.Connection) -> None:
     sql = resources.files("fin").joinpath("schema.sql").read_text(encoding="utf-8")
     _add_outbox_urgency(conn)  # primeiro: o backup é do banco como estava
+    if _table_sql(conn, "outbox") is not None and _table_sql(conn, "investor_profiles") is None:
+        _backup(conn, "e7-carteira")  # banco que já existe vai ganhar as tabelas da E7
     _prepare_proposals(conn)
     conn.executescript(sql)
     _finish_proposals(conn)

@@ -335,3 +335,47 @@ CREATE TABLE IF NOT EXISTS report_items (
     last_error TEXT,
     UNIQUE (month, seq)
 ) STRICT;
+
+-- E7: perfil, plano de aportes (com os itens do checklist) e cotações de ETF
+CREATE TABLE IF NOT EXISTS investor_profiles (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    level TEXT NOT NULL CHECK (level IN ('conservador','moderado','arrojado')),
+    score INT NOT NULL,
+    answers_json TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS invest_plans (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    amount_cents INT NOT NULL CHECK (amount_cents > 0),
+    excluded_json TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('manual','mensal')),
+    status TEXT NOT NULL CHECK (status IN ('proposed','approved','cancelled')),
+    decided_at TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS invest_items (
+    id INTEGER PRIMARY KEY,
+    plan_id INT NOT NULL REFERENCES invest_plans(id) ON DELETE CASCADE,
+    seq INT NOT NULL,
+    product TEXT NOT NULL,
+    institution TEXT NOT NULL,
+    amount_cents INT NOT NULL CHECK (amount_cents > 0),
+    detail TEXT NOT NULL,
+    parts_json TEXT NOT NULL,      -- destino -> centavos (reserva, meta:..., classes)
+    match_json TEXT NOT NULL,      -- como reconhecer na coleta da Pluggy
+    status TEXT NOT NULL CHECK (status IN ('pending','done','verified')),
+    done_at TEXT,
+    baseline_cents INT,
+    verified_at TEXT,
+    warned_at TEXT,
+    UNIQUE (plan_id, seq)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS market_quotes (
+    ticker TEXT PRIMARY KEY,
+    date TEXT NOT NULL,            -- pregão (AAAA-MM-DD)
+    close_cents INT NOT NULL CHECK (close_cents > 0),
+    fetched_at TEXT NOT NULL
+) STRICT;
