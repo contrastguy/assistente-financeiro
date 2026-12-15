@@ -17,6 +17,7 @@ from fin.calc import emergency, goalproj, installments, whatif
 from fin.calc.montecarlo import MAX_MONTHS
 from fin.calc.scenarios import MissingMarketData
 from fin.fmt import format_brl
+from fin.market import alphavantage as av
 from fin.market import store
 from fin.normalize import fold
 from fin.organizer import budget as bud
@@ -29,6 +30,7 @@ _FIELDS = {
                 "years"},
     "emergency": {"target_months"},
     "goals": set(),
+    "ativo": {"tickers"},
 }
 MAX_AMOUNT_CENTS = 100_000_000_000  # R$ 1 bilhão: teto de sanidade
 MARKER = "Premissas"
@@ -92,6 +94,12 @@ def parse_calc(raw: object) -> CalcRequest | CalcError | None:
         if p["target_months"] is not None and (type(p["target_months"]) is not int
                                                or not 1 <= p["target_months"] <= 36):
             return CalcError("alvo da reserva deve ser de 1 a 36 meses")
+    elif kind == "ativo":
+        t = p["tickers"]
+        if (not isinstance(t, list) or not 1 <= len(t) <= av.MAX_TICKERS
+                or any(av.normalize_ticker(x) is None for x in t)):
+            return CalcError(f"informe de 1 a {av.MAX_TICKERS} tickers válidos (ex.: PETR4, BOVA11, IVV)")
+        p = {"tickers": list(dict.fromkeys(av.normalize_ticker(x)[0] for x in t))}
     return CalcRequest(kind, p)
 
 
@@ -140,6 +148,8 @@ def _monthly_category_cost(conn: sqlite3.Connection, today: date,
 
 def run(conn: sqlite3.Connection, req: CalcRequest, today: date) -> CalcResult:
     """Executa o cálculo pedido. Faltou dado de mercado -> texto que diz o que fazer."""
+    if req.kind == "ativo":  # não depende do cache diário: busca sob demanda na Alpha Vantage
+        return CalcResult(*av.analyze(req.params["tickers"]))
     try:
         snap = store.load_snapshot(conn, today)
         return _run(conn, snap, req, today)

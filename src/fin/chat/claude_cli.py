@@ -10,7 +10,7 @@ blocos de imagem em base64, mantendo `--tools ""`; a saída vira um evento por l
 `type: result` tem o mesmo formato do envelope do `--output-format json`.
 
 O prompt vai pelo stdin (não aparece na lista de processos). O ambiente do subprocesso não
-leva TELEGRAM_*, PLUGGY_* nem FIN_PDF_*. Em timeout a ÁRVORE de processos é morta.
+leva TELEGRAM_*, PLUGGY_*, FIN_PDF_* nem ALPHAVANTAGE_*. Em timeout a ÁRVORE de processos é morta.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from pathlib import Path
 
 DEFAULT_MODEL = "sonnet"
 DEFAULT_TIMEOUT = 120
-_SECRET_PREFIXES = ("TELEGRAM_", "PLUGGY_", "FIN_PDF_")
+_SECRET_PREFIXES = ("TELEGRAM_", "PLUGGY_", "FIN_PDF_", "ALPHAVANTAGE_")
 
 
 class AiError(Exception):

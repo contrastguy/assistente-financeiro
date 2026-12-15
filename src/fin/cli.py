@@ -244,6 +244,22 @@ def mercado(
         typer.echo(report.market_text(store.load_snapshot(conn, _today()), _now_utc()))
 
 
+@app.command()
+def ativo(
+    tickers: Annotated[list[str], typer.Argument(help="1 a 3 tickers (ex.: PETR4 BOVA11 IVV).")],
+) -> None:
+    """Cotação e desempenho de ações, ETFs e FIIs pela Alpha Vantage (o mesmo que o bot usa)."""
+    from dotenv import find_dotenv, load_dotenv
+
+    from fin.market import alphavantage as av
+    load_dotenv(find_dotenv(usecwd=True))
+    if not 1 <= len(tickers) <= av.MAX_TICKERS:
+        typer.echo(f"Erro: informe de 1 a {av.MAX_TICKERS} tickers.", err=True)
+        raise typer.Exit(1)
+    body, premises = av.analyze(tickers)
+    typer.echo(body + (f"\n\n{premises}" if premises else ""))
+
+
 def _reais_to_cents(text: str) -> int:
     try:
         cents = round(float(text.strip().replace(".", "").replace(",", ".")
