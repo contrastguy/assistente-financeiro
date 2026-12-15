@@ -4,7 +4,6 @@ Sem commit aqui: quem commita é o laço do bot.
 """
 from __future__ import annotations
 
-import calendar
 import logging
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -15,174 +14,79 @@ from fin.calc import goalproj, installments
 from fin.cli import _MONTH_RE
 from fin.chat import proposals
 from fin.chat import service as chat_service
-from fin.fmt import br_date, format_brl
+from fin.fmt import format_brl
 from fin.market import report as market_report
 from fin.market import store as market_store
-from fin.normalize import local_date
 from fin.organizer import goals as G
 from fin.organizer import watch
-from fin.organizer.budget import budget_status
 from fin.report import closing as report_closing
 from fin.report import service as report_service
+from fin.telegram import cards, view
 from fin.telegram import files as telegram_files
 from fin.telegram import invest as telegram_invest
 from fin.telegram.client import TelegramError
 from fin.telegram.delivery import split_text
-from fin.telegram.reply import send_chart as _send_chart
-from fin.telegram.reply import send_reply, typing
-from fin.vigia.rules import item_accounts_label
+from fin.telegram import details as details_store
+from fin.telegram.reply import send_card, send_reply, send_text, show_details, typing
 
 log = logging.getLogger("fin.handlers")
 
-AJUDA = (
-    "Comandos:\n"
-    "/saldo - saldo de cada conta\n"
-    "/gastos [AAAA-MM] - gastos por categoria no mês\n"
-    "/faturas - faturas de cartão a vencer\n"
-    "/orcamento [AAAA-MM] - gasto do mês contra o orçamento\n"
-    "/vigias - seus avisos de limite (criados na conversa) e como removê-los\n"
-    "/metas - suas metas, progresso, aporte necessário e data provável\n"
-    "/fechamento [AAAA-MM] - fechamento do mês com gráficos (padrão: o mês passado; \"refazer\" gera de novo)\n"
-    "/parcelas - compras parceladas em andamento e o que já está comprometido\n"
-    "/cartoes - cartões de cada conta de cartão (para marcar um adicional como não seu)\n"
-    "/mercado - CDI, Selic, IPCA, Focus e Tesouro, com a data de cada fonte\n"
-    "/perfil - seu perfil de investidor (5 perguntas)\n"
-    "/carteira - carteira sugerida e o raio-X do que você tem\n"
-    "/investir 1000 - plano de onde aplicar; você aprova e compra\n"
-    "/status - saúde das conexões\n"
-    "/ajuda - esta lista\n"
-    "Você também pode mandar um áudio com a pergunta, ou um arquivo (PDF, foto, OFX, CSV, XLSX, "
-    "TXT); a legenda vira a pergunta."
-)
+AJUDA = cards.AJUDA
 LIVRE = "Ainda não converso livremente (vem na próxima etapa). Comandos: /ajuda"
 
 
-def _saldo(conn: sqlite3.Connection) -> str:
-    rows = queries.balances(conn)
-    if not rows:
-        return "Nenhuma conta."
-    labels = queries.account_labels(conn)
-    weights = queries.account_weights(conn)
-    lines = []
-    for r in rows:
-        name = labels.get(r["id"], r["name"]) + queries.weight_tag(weights.get(r["id"]))
-        line = f"{name}: {format_brl(r['balance_cents'])}"
-        if r["available_limit_cents"] is not None or r["credit_limit_cents"] is not None:
-            line += (f" (limite disponível {format_brl(r['available_limit_cents'])}"
-                     f" de {format_brl(r['credit_limit_cents'])})")
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _gastos(conn: sqlite3.Connection, arg: str | None, today: date) -> str:
+def _gastos(conn: sqlite3.Connection, arg: str | None, today: date) -> cards.Card:
     month = arg or today.strftime("%Y-%m")
     if not _MONTH_RE.fullmatch(month):
-        return "Mês inválido. Use /gastos AAAA-MM."
-    rows = queries.spending(conn, month)
-    lines = [f"Gastos de {month[5:]}/{month[:4]}:"]
-    lines += [f"{r['category']}: {format_brl(r['total_cents'])}" for r in rows]
-    lines.append(f"Total: {format_brl(sum(r['total_cents'] for r in rows))}")
-    return "\n".join(lines)
+        return cards.text_card("Mês inválido. Use /gastos AAAA-MM.")
+    return cards.gastos(conn, month)
 
 
-def _faturas(conn: sqlite3.Connection, today: date) -> str:
-    rows = queries.upcoming_bills(conn, today)
-    if not rows:
-        return "Nenhuma fatura a vencer."
-    return "\n".join(
-        f"{br_date(r['due_date'])} {r['account_name']}: {format_brl(r['total_cents'])}"
-        f" (mínimo {format_brl(r['minimum_cents'])})" for r in rows)
-
-
-def _orcamento(conn: sqlite3.Connection, arg: str | None, today: date) -> str:
+def _orcamento(conn: sqlite3.Connection, arg: str | None, today: date) -> cards.Card:
     month = arg or today.strftime("%Y-%m")
     if not _MONTH_RE.fullmatch(month):
-        return "Mês inválido. Use /orcamento AAAA-MM."
-    ref = date(int(month[:4]), int(month[5:]), 1)
-    st = budget_status(conn, month, ref)
-    if not st.lines:
-        return "Ainda não tenho histórico suficiente para sugerir orçamento."
-    head = f"Orçamento de {month[5:]}/{month[:4]}"
-    if month == today.strftime("%Y-%m"):
-        days = calendar.monthrange(today.year, today.month)[1]
-        head += f" (dia {today.day} de {days})"
-    lines = [head + ":"]
-    for r in st.lines:
-        flag = "⚠️ " if r["pct"] >= 100 else ""
-        tag = " (ajustado)" if r["source"] == "manual" else ""
-        lines.append(f"{flag}{r['category']}: {format_brl(r['spent_cents'])} de"
-                     f" {format_brl(r['budget_cents'])} ({r['pct']}%){tag}")
-    lines.append(f"Sem orçamento: {format_brl(st.unbudgeted_cents)}")
-    return "\n".join(lines)
+        return cards.text_card("Mês inválido. Use /orcamento AAAA-MM.")
+    return cards.orcamento(conn, month, today)
 
 
-def _status(conn: sqlite3.Connection) -> str:
-    active = {i for (i,) in conn.execute("SELECT id FROM items WHERE active = 1")}
-    lines = []
-    for r in queries.status(conn):
-        if r["item_id"] not in active:
-            continue
-        consent = br_date(local_date(r["consent_expires_at"])) if r["consent_expires_at"] else "-"
-        lines.append(f"{r['health_level']} {item_accounts_label(conn, r['item_id'])}: "
-                     f"{r['health_message']} · consentimento até {consent}")
-    return "\n".join(lines) or "Nenhuma conexão ativa."
-
-
-def _metas(conn: sqlite3.Connection, today: date) -> str:
+def _metas(conn: sqlite3.Connection, today: date) -> cards.Card:
     text = goalproj.render_all(conn, market_store.load_snapshot(conn, today), today)
+    card = cards.plain_card(text, split_at="Premissas e fontes")
     if G.list_goals(conn):
-        text += "\nPara criar, mudar ou remover uma meta, diga na conversa (eu mostro e você confirma)."
-    return text
+        hint = view.plain("Para criar, mudar ou remover uma meta, diga na conversa (eu mostro e você"
+                          " confirma).")
+        card = cards.Card(view.Html(f"{card.text}\n\n{view.italic(view.strip_tags(hint))}"),
+                          card.details, _goals_chart(conn, today), "Progresso das metas")
+    return card
 
 
-def _cartoes(conn: sqlite3.Connection, today: date) -> str:
-    cards = queries.cards(conn, today)
-    untagged = queries.cards_untagged_cents(conn, today)
-    if not cards:
-        return ("Ainda não identifiquei o final dos cartões (a Pluggy informa a cada sincronização;"
-                " aparece nas próximas coletas).")
-    labels = queries.account_labels(conn)
-    lines = ["Cartões por final (gasto deste mês, sem pagamento de fatura):"]
-    last = None
-    for c in cards:
-        if c["account_id"] != last:
-            lines.append(f"{labels.get(c['account_id'], '?')}:")
-            last = c["account_id"]
-        shops = ", ".join(c["merchants"]) or "sem compras recentes"
-        lines.append(f"- {c['alias']} (final {c['tail']}): {format_brl(c['month_cents'])}"
-                     f"{queries.weight_tag(c['weight_pct'])}; compras: {shops}")
-    if untagged:
-        lines.append(f"Ainda sem final identificado neste mês: {format_brl(untagged)}.")
-    lines.append("Para marcar um adicional como não seu, diga na conversa, por exemplo: \"o cartão"
-                 " final 1234 não é meu\".")
-    return "\n".join(lines)
-
-
-def _command(conn: sqlite3.Connection, text: str, today: date, now_utc: datetime | None = None) -> str:
+def _command(conn: sqlite3.Connection, text: str, today: date,
+             now_utc: datetime | None = None) -> cards.Card:
     parts = text.split()
     cmd = parts[0].split("@")[0].lower()
+    arg = parts[1] if len(parts) > 1 else None
     if cmd in ("/start", "/ajuda"):
-        return AJUDA
+        return cards.Card(AJUDA)
     if cmd == "/saldo":
-        return _saldo(conn)
+        return cards.saldo(conn)
     if cmd == "/gastos":
-        return _gastos(conn, parts[1] if len(parts) > 1 else None, today)
+        return _gastos(conn, arg, today)
     if cmd == "/faturas":
-        return _faturas(conn, today)
+        return cards.faturas(conn, today)
     if cmd == "/status":
-        return _status(conn)
+        return cards.status(conn)
     if cmd == "/orcamento":
-        return _orcamento(conn, parts[1] if len(parts) > 1 else None, today)
+        return _orcamento(conn, arg, today)
     if cmd == "/metas":
         return _metas(conn, today)
     if cmd == "/parcelas":
-        return installments.render(installments.active(conn, today), today)
+        return cards.parcelas(installments.active(conn, today), today)
     if cmd == "/cartoes":
-        return _cartoes(conn, today)
+        return cards.cartoes(conn, today)
     if cmd == "/mercado":
-        return market_report.market_text(market_store.load_snapshot(conn, today),
-                                         now_utc or datetime.now(timezone.utc))
-    return LIVRE
+        return cards.mercado(market_store.load_snapshot(conn, today),
+                             now_utc or datetime.now(timezone.utc))
+    return cards.text_card(LIVRE)
 
 
 def _suppress(conn: sqlite3.Connection, data: str, now_utc: datetime) -> str:
@@ -212,12 +116,12 @@ def _decide_proposal(conn: sqlite3.Connection, data: str, now_utc: datetime) -> 
     return proposals.apply(conn, proposal_id, now_utc).message
 
 
-def _vigias(conn: sqlite3.Connection, today: date) -> tuple[str, list | None]:
+def _vigias(conn: sqlite3.Connection, today: date) -> cards.Card:
     """Lista os vigias do usuário com o gasto atual; um botão por vigia remove."""
     rules = watch.list_rules(conn)
     if not rules:
-        return ("Você ainda não tem vigias. Peça na conversa, por exemplo: "
-                "\"me avise se delivery passar de R$ 300 no mês\".", None)
+        return cards.text_card("Você ainda não tem vigias. Peça na conversa, por exemplo: "
+                               "\"me avise se delivery passar de R$ 300 no mês\".")
     lines = ["Seus vigias (avisam quando o gasto passa do limite; toque para remover):"]
     buttons: list[list[tuple[str, str]]] = []
     for i, r in enumerate(rules, 1):
@@ -227,7 +131,7 @@ def _vigias(conn: sqlite3.Connection, today: date) -> tuple[str, list | None]:
         if not buttons or len(buttons[-1]) >= 5:
             buttons.append([])
         buttons[-1].append((f"🗑 {i}", f"wr:{r.id}"))
-    return "\n".join(lines), buttons
+    return cards.Card(view.plain("\n".join(lines)), buttons=buttons)
 
 
 def _remove_watch(conn: sqlite3.Connection, data: str) -> str:
@@ -349,19 +253,17 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
             telegram_invest.command(conn, client, chat_id, text, today, now_utc, commit)
             return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/metas":
-            client.send_message(chat_id, _metas(conn, today))
-            _send_chart(client, chat_id, _goals_chart(conn, today))
+            send_card(client, chat_id, _metas(conn, today))
             return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/fechamento":
             _fechamento(conn, client, chat_id, ai, text, today, now_utc, commit)
             return
         if text.startswith("/") and text.split()[0].split("@")[0].lower() == "/vigias":
-            body, buttons = _vigias(conn, today)
-            client.send_message(chat_id, body, buttons)
+            send_card(client, chat_id, _vigias(conn, today))
             return
         if text.startswith("/") or ai is None:
-            reply = _command(conn, text, today, now_utc) if text.startswith("/") else LIVRE
-            client.send_message(chat_id, reply)
+            send_card(client, chat_id, _command(conn, text, today, now_utc)
+                      if text.startswith("/") else cards.text_card(LIVRE))
             return
         _free_text(conn, client, chat_id, ai, text, today, now_utc, commit)
         return
@@ -370,6 +272,13 @@ def handle_update(conn: sqlite3.Connection, client, chat_id: int, update: dict,
         if query.get("message", {}).get("chat", {}).get("id") != chat_id:
             return
         data = query.get("data") or ""
+        if data.startswith(details_store.PREFIX):
+            notice = show_details(client, chat_id, data)
+            try:
+                client.answer_callback(query["id"], notice)
+            except TelegramError:
+                pass  # só o aviso do toque; os detalhes já foram enviados
+            return
         if data.startswith("fx:"):
             telegram_files.callback(conn, client, chat_id, query, now_utc, commit)
             return

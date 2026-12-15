@@ -272,3 +272,77 @@ def budget_chart(rows: list[tuple[str, int, int | None, bool]], title: str = "",
         label = format_brl(spent) + (f" / {format_brl(budget)}" if budget else "")
         c.text(width - 12, y + 6, label, anchor="r")
     return c.png()
+
+
+SERIES = ((31, 78, 121), (230, 126, 34), (46, 125, 50))   # azul, laranja, verde (ativo 1, 2, 3)
+LOSS = (200, 40, 40)
+
+
+def _pct_label(v: float) -> str:
+    return f"{v:.1f}%".replace(".", ",")
+
+
+def returns_chart(periods: list[str], series: list[tuple[str, list[float | None]]],
+                  title: str = "", width: int = 720) -> bytes:
+    """Variação de preço por período: uma barra horizontal por ativo, a partir de uma linha de zero.
+
+    `series` = [(ticker, [valor % de cada período ou None]), ...] (até 3). Texto grande: a imagem
+    aparece pequena no celular."""
+    scale = 3
+    bar_h, gap, top = 24, 22, 96
+    group_h = len(series) * (bar_h + 4) + gap
+    height = top + group_h * max(len(periods), 1) + 10
+    c = Canvas(width, height)
+    vals = [v for _, vs in series for v in vs if v is not None] or [1.0]
+    pos, neg = max(max(vals), 0.0), -min(min(vals), 0.0)
+    left, right = 190, 120
+    span = max(pos + neg, 1.0)
+    pw = width - left - right
+    zero = left + round(neg / span * pw)
+    if title:
+        c.text(12, 12, title, scale=scale)
+    x = 12
+    for k, (name, _) in enumerate(series):
+        c.rect(x, 54, x + 18, 72, SERIES[k % len(SERIES)])
+        c.text(x + 26, 52, name, scale=scale)
+        x += 26 + len(_clean(name)) * 6 * scale + 24
+    for g, label in enumerate(periods):
+        y0 = top + g * group_h
+        c.text(12, y0 + 4, label, scale=scale)
+        for k, (_, vs) in enumerate(series):
+            v = vs[g] if g < len(vs) else None
+            if v is None:
+                continue
+            y = y0 + k * (bar_h + 4)
+            end = zero + round(v / span * pw)
+            c.rect(min(zero, end), y, max(zero, end) + (1 if end == zero else 0), y + bar_h,
+                   SERIES[k % len(SERIES)] if v >= 0 else LOSS)
+            if v >= 0:
+                c.text(end + 8, y + 2, _pct_label(v), scale=scale)
+            else:
+                c.text(end - 8, y + 2, _pct_label(v), scale=scale, anchor="r")
+    c.line(zero, top - 8, zero, height - 8, AXIS, thick=2)
+    return c.png()
+
+
+def column_chart(rows: list[tuple[str, int]], title: str = "", width: int = 720,
+                 height: int = 380) -> bytes:
+    """Colunas simples: (rótulo, centavos) com o valor em cima de cada coluna. Texto grande."""
+    scale = 3
+    c = Canvas(width, height)
+    top, bottom, left = 96, 56, 16
+    if title:
+        c.text(12, 12, title, scale=scale)
+    ymax = max([v for _, v in rows] + [1])
+    n = max(len(rows), 1)
+    slot = (width - 2 * left) // n
+    bar = max(slot - 24, 12)
+    ph = height - top - bottom
+    for k, (label, v) in enumerate(rows):
+        x0 = left + k * slot + (slot - bar) // 2
+        h = round(max(v, 0) / ymax * ph)
+        c.rect(x0, top + ph - h, x0 + bar, top + ph, LINE)
+        c.text(x0 + bar // 2, top + ph - h - 26, money_label(v), scale=2, anchor="c")
+        c.text(left + k * slot + slot // 2, top + ph + 14, label, scale=2, anchor="c")
+    c.line(left, top + ph, width - left, top + ph, AXIS, thick=2)
+    return c.png()

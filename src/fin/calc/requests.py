@@ -52,6 +52,8 @@ class CalcResult:
     body: str          # o que a IA lê (números calculados)
     premises: str      # o que o código anexa à resposta ("" se não há)
     chart: bytes | None = None   # PNG opcional ("e se"); a resposta já é completa sem ele
+    card: str | None = None      # texto pronto para o usuário (HTML do Telegram), se a IA falhar
+    caption: str | None = None   # legenda curta do gráfico
 
 
 def _money(v: object) -> bool:
@@ -149,7 +151,11 @@ def _monthly_category_cost(conn: sqlite3.Connection, today: date,
 def run(conn: sqlite3.Connection, req: CalcRequest, today: date) -> CalcResult:
     """Executa o cálculo pedido. Faltou dado de mercado -> texto que diz o que fazer."""
     if req.kind == "ativo":  # não depende do cache diário: busca sob demanda na Alpha Vantage
-        return CalcResult(*av.analyze(req.params["tickers"]))
+        stats, errors = av.collect(req.params["tickers"])
+        body, premises = av.render(stats, errors)
+        from fin.telegram import cards  # texto do usuário (a IA lê só o `body`)
+        card = cards.ativos(stats, errors)
+        return CalcResult(body, premises, card.chart, card.text, card.caption)
     try:
         snap = store.load_snapshot(conn, today)
         return _run(conn, snap, req, today)

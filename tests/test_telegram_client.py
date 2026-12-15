@@ -133,3 +133,24 @@ def test_send_photo_error_has_no_token(respx_mock, client):
     with pytest.raises(TelegramError) as err:
         client.send_photo(7, b"x")
     assert TOKEN not in str(err.value)
+
+
+@respx.mock(base_url=BASE)
+def test_html_message_uses_parse_mode_html(respx_mock, client):
+    from fin.telegram.view import Html
+    route = respx_mock.post(f"{URL}/sendMessage").respond(json={"ok": True, "result": {"message_id": 1}})
+    client.send_message(7, Html("<b>oi</b>"))
+    assert json.loads(route.calls.last.request.content)["parse_mode"] == "HTML"
+
+
+@respx.mock(base_url=BASE)
+def test_html_rejected_by_telegram_is_resent_as_plain_text(respx_mock, client):
+    from fin.telegram.view import Html
+    route = respx_mock.post(f"{URL}/sendMessage").mock(side_effect=[
+        httpx.Response(400, json={"ok": False, "error_code": 400,
+                                  "description": "Bad Request: can't parse entities: x"}),
+        httpx.Response(200, json={"ok": True, "result": {"message_id": 5}}),
+    ])
+    assert client.send_message(7, Html("<b>oi &lt; você</b>")) == 5
+    last = json.loads(route.calls.last.request.content)
+    assert last["text"] == "oi < você" and "parse_mode" not in last

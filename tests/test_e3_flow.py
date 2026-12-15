@@ -56,6 +56,13 @@ def press(data):
             "message": {"chat": {"id": 7}, "message_id": 1}}}
 
 
+def details_of(c, send):
+    """Aperta 'Ver detalhes' da última mensagem enviada e devolve o texto dos detalhes."""
+    data = next(b[1] for row in (c.sent[-1][1] or []) for b in row if b[1].startswith("dt:"))
+    send(press(data))
+    return c.sent[-1][0]
+
+
 def world(conn):
     from test_market import Http
     add_item(conn)
@@ -88,9 +95,11 @@ def test_user_creates_a_goal_by_chatting_and_sees_amount_and_date(conn):
     assert c.answers[-1].startswith("Salvo: meta 'Viagem'")
     handle_update(conn, c, 7, msg("/metas"), TODAY, NOW)
     metas = c.sent[-1][0]
-    assert "1. Viagem: R$ 4.000,00 de R$ 15.000,00 (26%)" in metas
+    assert "Viagem" in metas and "R$ 4.000,00 de R$ 15.000,00" in metas and "26%" in metas
     assert "para chegar no prazo: base R$" in metas and "com R$ 600,00/mês chega em" in metas
-    assert "Premissas e fontes" in metas and "27/11/2026" in metas
+    assert "Premissas e fontes" not in metas  # ficam atrás do botão
+    premises = details_of(c, lambda u: handle_update(conn, c, 7, u, TODAY, NOW))
+    assert "Premissas e fontes" in premises and "27/11/2026" in premises
     assert len(c.photos) == 1 and c.photos[0][:4] == b"\x89PNG"
 
 
@@ -104,7 +113,9 @@ def test_user_asks_what_if_and_gets_numbers_premises_and_chart(conn):
                   TODAY, NOW, ai=ai)
     text = c.sent[0][0]
     assert "Em 5 anos o CDB fica à frente" in text
-    assert "Premissas e fontes:" in text and "CDI = Selic menos" in text
+    assert "Premissas e fontes" not in text  # só no botão
+    premises = details_of(c, lambda u: handle_update(conn, c, 7, u, TODAY, NOW))
+    assert "Premissas e fontes:" in premises and "CDI = Selic menos" in premises
     assert "Em 10 anos: como está R$" in ai.prompts[1]  # números calculados pelo código na 2ª etapa
     assert len(c.photos) == 1
 
@@ -122,7 +133,7 @@ def test_user_marks_additional_card_as_not_mine_and_spending_changes(conn):
     after = sum(r["total_cents"] for r in queries.spending(conn, "2026-12"))
     assert (before, after) == (14_000, 9_000)
     handle_update(conn, c, 7, msg("/cartoes"), TODAY, NOW)
-    assert "cartão 1 (final 1234)" in c.sent[-1][0] and "[não é meu" in c.sent[-1][0]
+    assert "cartão 1 · 1234 (não é meu)" in c.sent[-1][0]
 
 
 def test_without_market_data_the_bot_says_so_instead_of_inventing(conn):

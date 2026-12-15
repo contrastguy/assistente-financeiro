@@ -52,6 +52,13 @@ def press(data):
             "message": {"chat": {"id": 7}, "message_id": 1}}}
 
 
+def details_of(c, send):
+    """Aperta 'Ver detalhes' da última mensagem enviada e devolve o texto dos detalhes."""
+    data = next(b[1] for row in (c.sent[-1][1] or []) for b in row if b[1].startswith("dt:"))
+    send(press(data))
+    return c.sent[-1][0]
+
+
 def test_user_adjusts_a_budget_by_chatting(conn):
     add_item(conn)
     acc = add_account(conn)
@@ -80,7 +87,7 @@ def test_user_adjusts_a_budget_by_chatting(conn):
     send(press(buttons[0][0][1]))
     assert c.answers[-1].startswith("Salvo")
     send(msg("/orcamento", 2))
-    assert "Restaurantes: R$ 0,00 de R$ 800,00 (0%) (ajustado)" in c.sent[-1][0]
+    assert "Restaurantes*" in details_of(c, send)  # * = ajustado por você
 
     # 3. gasto passa de 100% do ajuste manual (e de 120% do automático não): Vigia avisa 1 vez
     add_tx(conn, acc, "2026-12-10", "JANTAR", -81000, category="Restaurantes")
@@ -100,7 +107,8 @@ def test_user_adjusts_a_budget_by_chatting(conn):
     assert "volta para R$ 640,00 (automático)" in text
     send(press(buttons[0][0][1]))
     send(msg("/orcamento", 4))
-    assert "(ajustado)" not in c.sent[-1][0] and "de R$ 640,00" in c.sent[-1][0]
+    detail = details_of(c, send)
+    assert "Restaurantes*" not in detail and "640,00" in detail  # voltou ao automático
 
 
 def test_user_creates_and_removes_a_watch_by_chatting(conn):
@@ -181,7 +189,8 @@ def test_correction_that_learns_applies_to_history_and_respects_specific_rules(c
     assert cats == {"IFOOD *PEDIDO 1": "Alimentação", "IFOOD *PEDIDO 2": "Alimentação",
                     "IFOOD *MERCADO 9": "Mercado", "PADARIA": "Alimentação"}
     send(msg("/gastos 2026-12", 2))
-    assert "Alimentação: R$ 110,00" in c.sent[-1][0] and "Mercado: R$ 90,00" in c.sent[-1][0]
+    gastos = c.sent[-1][0]
+    assert "R$ 200,00" in gastos and "Alimentação  110,00  55%" in gastos and "Mercado       90,00  45%" in gastos
 
 
 def test_user_marks_a_card_as_not_mine_then_shared(conn):
@@ -211,15 +220,15 @@ def test_user_marks_a_card_as_not_mine_then_shared(conn):
     send(press(buttons[0][0][1]))
     assert budget_status(conn, "2026-12", TODAY).lines[0]["budget_cents"] == 40000  # orçamento só do meu
     send(msg("/gastos 2026-11", 2))
-    assert "Mercado: R$ 400,00" in c.sent[-1][0]
+    assert "R$ 400,00" in c.sent[-1][0] and "Mercado  400,00  100%" in c.sent[-1][0]
     send(msg("/faturas", 3))
     assert c.sent[-1][0] == "Nenhuma fatura a vencer."
     send(msg("/saldo", 4))
-    assert "Cartão da mãe [não é meu: fora dos gastos]" in c.sent[-1][0]
+    assert "Cartão da mãe*" in c.sent[-1][0] and "compartilhada ou fora da sua conta" in c.sent[-1][0]
 
     send(msg("na verdade metade é minha", 5), ScriptedAi(
         ("Compartilhada.", {"kind": "set_account_share", "account": "Cartão da mãe",
                             "weight_pct": 50})))
     send(press(c.sent[-1][1][0][0][1]))
     send(msg("/gastos 2026-11", 6))
-    assert "Mercado: R$ 700,00" in c.sent[-1][0]  # 400 + 50% de 600
+    assert "Mercado  700,00" in c.sent[-1][0]  # 400 + 50% de 600

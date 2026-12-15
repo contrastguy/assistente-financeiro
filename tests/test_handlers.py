@@ -45,6 +45,15 @@ def run(conn, update):
     return c
 
 
+def open_details(conn, c, today=TODAY):
+    """Aperta o botão 'Ver detalhes' da última mensagem e devolve o texto enviado."""
+    data = next(b[1] for row in (c.last_buttons or []) for b in row if b[1].startswith("dt:"))
+    before = len(c.sent)
+    handle_update(conn, c, 7, cb(data), today, NOW)
+    assert len(c.sent) == before + 1
+    return c.sent[-1][1]
+
+
 def add_alert(conn, silenceable=1, rule="r1", target="t1"):
     cur = conn.execute(
         "insert into alerts(key, rule, target, urgency, text, status, silenceable, created_at)"
@@ -75,8 +84,10 @@ def test_saldo_lists_accounts_and_card_limit(conn):
     conn.execute("update accounts set balance_cents = -50000, available_limit_cents = 100000,"
                  " credit_limit_cents = 300000 where id = ?", (k,))
     text = run(conn, msg("/saldo")).sent[0][1]
-    assert "R$ 40.116,74" in text
-    assert "limite disponível R$ 1.000,00 de R$ 3.000,00" in text
+    assert text.startswith("<b>Você tem R$ 40.116,74 em contas e R$ 500,00 em faturas de cartão.</b>")
+    assert "Conta Corrente" in text and "40.116,74" in text
+    assert "1.000,00  33%" in text  # limite livre, com a porcentagem
+    assert len(text) < 1200
 
 
 def test_saldo_empty(conn):
@@ -84,7 +95,7 @@ def test_saldo_empty(conn):
 
 
 def test_gastos_month_argument_and_invalid(conn):
-    assert "Gastos de 10/2026:" in run(conn, msg("/gastos 2026-10")).sent[0][1]
+    assert "10/2026" in run(conn, msg("/gastos 2026-10")).sent[0][1]
     assert "Mês inválido" in run(conn, msg("/gastos 2026-13")).sent[0][1]
 
 
@@ -93,12 +104,13 @@ def test_gastos_default_month_and_total(conn):
     a = add_account(conn)
     add_tx(conn, a, "2026-11-03", "mercado", -2500, category="Groceries")
     text = run(conn, msg("/gastos")).sent[0][1]
-    assert text.startswith("Gastos de 11/2026:")
-    assert "Total: R$ 25,00" in text
+    assert text.startswith("<b>Você gastou R$ 25,00 em 11/2026")
+    assert "Groceries" in text and "100%" in text
 
 
 def test_gastos_empty_total_zero(conn):
-    assert "Total: R$ 0,00" in run(conn, msg("/gastos")).sent[0][1]
+    text = run(conn, msg("/gastos")).sent[0][1]
+    assert text == "Sem gastos em 11/2026."
 
 
 def test_faturas(conn):
@@ -108,7 +120,8 @@ def test_faturas(conn):
     from tests.factories import add_bill
     add_bill(conn, k, "2026-11-20", 123456)
     text = run(conn, msg("/faturas")).sent[0][1]
-    assert "20/11/2026" in text and "VISA" in text and "R$ 1.234,56" in text
+    assert text.startswith("<b>") and "R$ 1.234,56" in text
+    assert "20/11" in text and "VISA" in text and "10 dias" in text
 
 
 def test_status_uses_bank_account_names(conn):
@@ -119,8 +132,8 @@ def test_status_uses_bank_account_names(conn):
     add_item(conn, "old", active=0)
     text = run(conn, msg("/status")).sent[0][1]
     assert "Banco Bradesco" in text and "MeuPluggy" not in text
-    assert "OK" in text and "consentimento até 15/01/2027" in text
-    assert len(text.splitlines()) == 1
+    assert "✅" in text and "consentimento até 15/01/2027" in text
+    assert len([l for l in text.splitlines() if "Banco Bradesco" in l]) == 1
 
 
 def test_ajuda_and_start(conn):
@@ -174,18 +187,17 @@ def test_orcamento_lists_pct_and_flag(conn):
     add_tx(conn, acc, "2026-11-03", "x", -12000, category="Restaurantes")
     add_tx(conn, acc, "2026-11-03", "y", -5000, category="Mercado")
     text = run(conn, msg("/orcamento")).sent[0][1]
-    lines = text.splitlines()
-    assert lines[0] == "Orçamento de 11/2026 (dia 10 de 30):"
-    assert lines[1] == "⚠️ Restaurantes: R$ 120,00 de R$ 100,00 (120%)"
-    assert lines[2] == "Mercado: R$ 50,00 de R$ 500,00 (10%)"
-    assert lines[-1] == "Sem orçamento: R$ 0,00"
+    assert text.startswith("<b>1 categoria estourou o orçamento de 11/2026")
+    assert "Restaurantes" in text and "120%" in text
+    assert "Mercado" not in text  # o que está tranquilo fica só nos detalhes
 
 
 def test_orcamento_marks_manual_adjustment(conn):
     from fin.organizer.budget import set_override
     _history(conn)
     set_override(conn, "Restaurantes", 80000)
-    assert "Restaurantes: R$ 0,00 de R$ 800,00 (0%) (ajustado)" in run(conn, msg("/orcamento")).sent[0][1]
+    c = run(conn, msg("/orcamento"))
+    assert "Restaurantes" in open_details(conn, c) and "ajustado" in c.sent[-1][1]
 
 
 def test_orcamento_invalid_month_and_no_history_and_help(conn):
@@ -357,10 +369,9 @@ def test_saldo_disambiguates_duplicate_names_and_tags_weights(conn):
     c = add_account(conn, name="Cartão da mãe", type="CREDIT", subtype="CREDIT_CARD")
     conn.execute("insert into account_weights values (?, 0, 'x')", (c,))
     conn.execute("insert into account_weights values (?, 30, 'x')", (b,))
-    lines = run(conn, msg("/saldo")).sent[0][1].splitlines()
-    assert "Banco X (conta corrente): R$ 0,00" in lines
-    assert "Banco X (poupança) [compartilhado: 30% é meu]: R$ 0,00" in lines
-    assert "Cartão da mãe [não é meu: fora dos gastos]: R$ 0,00" in lines
+    text = run(conn, msg("/saldo")).sent[0][1]
+    assert "X corrente" in text and "X poupança*" in text
+    assert "Cartão da mãe*" in text and "* compartilhada" in text
 
 
 def _e3_world(conn):
@@ -391,7 +402,9 @@ def test_mercado_command_shows_sources_and_dates(conn):
     c = FakeClient()
     handle_update(conn, c, 7, msg("/mercado"), date(2026, 12, 2), NOW)
     text = c.sent[0][1]
-    assert "CDI: 13,65% a.a. (BCB/SGS, 01/12/2026)" in text and "Tesouro Selic" in text
+    assert ".." not in text
+    assert text.startswith("<b>CDI 13,65% a.a.") and "BCB/SGS" in text and "01/12" in text
+    assert "Tesouro Selic" in open_details(conn, c, date(2026, 12, 2))
 
 
 def test_metas_command_lists_progress_and_points_to_chat(conn):
@@ -399,8 +412,10 @@ def test_metas_command_lists_progress_and_points_to_chat(conn):
     c = FakeClient()
     handle_update(conn, c, 7, msg("/metas"), date(2026, 12, 2), NOW)
     text = c.sent[0][1]
-    assert "1. Viagem: R$ 3.000,00 de R$ 10.000,00 (30%)" in text and "Premissas e fontes" in text
-    assert text.endswith("diga na conversa (eu mostro e você confirma).")
+    assert "Viagem" in text and "R$ 3.000,00 de R$ 10.000,00" in text and "30%" in text
+    assert "Premissas e fontes" not in text and "Premissas e fontes" in open_details(
+        conn, c, date(2026, 12, 2))
+    assert "diga na conversa" in text
     assert c.last_buttons is None  # remover meta é por proposta na conversa, não por botão
 
 
@@ -414,10 +429,11 @@ def test_parcelas_and_cartoes_commands(conn):
     c = FakeClient()
     handle_update(conn, c, 7, msg("/parcelas"), date(2026, 12, 2), NOW)
     handle_update(conn, c, 7, msg("/cartoes"), date(2026, 11, 20), NOW)
-    assert "parcela 2/6" in c.sent[0][1] and "R$ 100,00 por mês" in c.sent[0][1]
+    assert "R$ 100,00" in c.sent[0][1] and "LOJA X" in c.sent[0][1]
     cards = c.sent[1][1]
-    assert "cartão 1 (final 1234)" in cards and "cartão 2 (final 8670)" in cards and "NETFLIX" in cards
+    assert "cartão 1 · 1234" in cards and "cartão 2 · 8670" in cards
     assert "não é meu" in cards  # a dica de como marcar
+    assert "NETFLIX" in open_details(conn, c, date(2026, 11, 20))
 
 
 def test_cartoes_without_tails_explains(conn):

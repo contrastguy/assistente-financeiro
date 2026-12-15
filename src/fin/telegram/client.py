@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 
+from fin.telegram import view
+
 BASE_URL = "https://api.telegram.org"
 ALLOWED_UPDATES = ["message", "callback_query"]
 
@@ -92,6 +94,10 @@ class TelegramClient:
     def send_message(
         self, chat_id: int, text: str, buttons: list[list[tuple[str, str]]] | None = None
     ) -> int:
+        """Texto puro, ou HTML do Telegram quando `text` é um `view.Html`.
+
+        Se o Telegram recusar a formatação (400 "can't parse entities"), reenvia o mesmo texto
+        sem as tags: a resposta nunca se perde por causa de uma tag."""
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -103,6 +109,14 @@ class TelegramClient:
                     [{"text": t, "callback_data": d} for t, d in row] for row in buttons
                 ]
             }
+        if isinstance(text, view.Html):
+            try:
+                return self._call("sendMessage", {**payload, "text": str(text),
+                                                  "parse_mode": "HTML"})["message_id"]
+            except TelegramError as err:
+                if err.status != 400 or "parse" not in (err.description or "").lower():
+                    raise
+                payload["text"] = view.strip_tags(text)
         return self._call("sendMessage", payload)["message_id"]
 
     def send_photo(self, chat_id: int, png: bytes, caption: str | None = None) -> int:

@@ -291,7 +291,7 @@ def test_iteration_free_text_goes_to_ai_and_commands_do_not(conn):
     c = FakeClient([[_text(10, "como estão meus gastos?"), upd(11)]])
     c.send_chat_action = lambda chat, action: None
     bot_iteration(conn, c, 7, NOW, ai=ai)
-    assert c.sent[0] == "resposta da IA" and c.sent[1].startswith("Comandos:")
+    assert c.sent[0] == "resposta da IA" and "Posso responder por comando ou conversa" in c.sent[1]
     assert len(ai.prompts) == 1  # /ajuda não chamou a IA
 
 

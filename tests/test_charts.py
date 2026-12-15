@@ -72,3 +72,12 @@ def test_progress_chart_fill_width_follows_percentage():
     assert row(bar(1)).count(charts.BAR) == w - 24
     assert row(bar(2)).count(charts.BAR) == 0
     assert charts.progress_chart([]) and decode(charts.progress_chart([]))
+
+
+def test_returns_chart_and_column_chart_are_valid_small_pngs():
+    png = charts.returns_chart(["1 mes", "12 meses"], [("PETR4", [3.2, -8.5]), ("IVV", [1.0, None])],
+                               "VARIACAO")
+    w, h, _ = decode(png)
+    assert w == 720 and 150 < h < 700 and len(png) < 60_000
+    w2, h2, _ = decode(charts.column_chart([("JAN", 10000), ("FEV", 25000)], "PARCELAS"))
+    assert (w2, h2) == (720, 380)

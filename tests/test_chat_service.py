@@ -51,7 +51,7 @@ def ask(db, ai, text="oi", now=NOW, **kw):
 def test_plain_question_records_history_and_usage(db):
     ai = FakeAi(out("Você gastou R$ 640,00."))
     r, _ = ask(db, ai, "quanto gastei com restaurantes?")
-    assert r == svc.ChatReply("Você gastou R$ 640,00.", None)
+    assert r == svc.ChatReply("Você gastou R$ 640,00.", None, main="Você gastou R$ 640,00.")
     assert [x[0] for x in db.execute("select role from chat_messages order by id")] == [
         "user", "assistant"]
     row = db.execute("select kind, ok, input_tokens, cost_usd, error from ai_calls").fetchone()

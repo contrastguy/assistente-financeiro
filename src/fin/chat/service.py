@@ -50,6 +50,9 @@ class ChatReply:
     text: str
     proposal_id: int | None = None
     chart: bytes | None = None
+    main: str | None = None      # parte principal (sem as premissas); `text` segue completo (histórico)
+    details: str = ""            # premissas e fontes: ficam atrás do botão "Ver detalhes"
+    caption: str | None = None   # legenda curta do gráfico
 
 
 def _no_commit() -> None:
@@ -139,13 +142,14 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             reply = "\n\n".join(x for x in (done.body, done.premises) if x)
             history.save_message(conn, "assistant", reply, now_utc)
             commit()
-            return ChatReply(reply, None, done.chart)
+            return ChatReply(reply, None, done.chart, main=done.card or done.body,
+                             details=done.premises if not done.card else "", caption=done.caption)
         commit()
         return ChatReply(FALLBACK)
 
     structured = result.structured or {}
     ai_text = (result.text or "").strip() or EMPTY
-    reply = ai_text
+    reply = main = ai_text
     if done is not None and done.premises:
         reply = f"{reply}\n\n{done.premises}"
     allowed = "\n".join([snapshot, *extras, text, *(m["text"] for m in past),
@@ -153,8 +157,10 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
     # com imagem não há como saber de onde o percentual veio
     unsupported = [] if images else cx.unsupported_percentages(ai_text, allowed)
     if unsupported:
-        reply += ("\n\n⚠️ Confira: os percentuais " + ", ".join(unsupported) + " não vieram dos"
-                  " dados nem do cálculo; trate como estimativa do assistente.")
+        warn = ("\n\n⚠️ Confira: os percentuais " + ", ".join(unsupported) + " não vieram dos"
+                " dados nem do cálculo; trate como estimativa do assistente.")
+        reply += warn
+        main += warn
     proposal_id = None
     raw = structured.get("proposal")
     if raw is not None and attachment is not None:
@@ -164,8 +170,10 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
         elif kind != "add_transaction" and not text:
             # sem legenda, nada que o usuário escreveu pede mudança: o pedido viria do arquivo
             raw = None
-            reply += ("\n\n(Não preparei alterações a partir só do arquivo. Se quiser uma, mande "
-                      "com uma legenda dizendo o quê.)")
+            note = ("\n\n(Não preparei alterações a partir só do arquivo. Se quiser uma, mande "
+                    "com uma legenda dizendo o quê.)")
+            reply += note
+            main += note
     if raw is not None:
         parsed = proposals.parse_proposal(conn, raw, today)
         if isinstance(parsed, proposals.ValidProposal):
@@ -173,9 +181,14 @@ def answer(conn: sqlite3.Connection, ai, text: str, today: date, now_utc: dateti
             summary = conn.execute("SELECT summary FROM proposals WHERE id = ?",
                                    (proposal_id,)).fetchone()[0]
             reply = f"{reply}\n\n{summary}\nSalvar?"
+            main = f"{main}\n\n{summary}\nSalvar?"
         else:
-            reply = f"{reply}\n\n(Não consegui montar uma alteração válida: {parsed.reason}.)"
+            note = f"\n\n(Não consegui montar uma alteração válida: {parsed.reason}.)"
+            reply += note
+            main += note
     history.save_message(conn, "assistant",
                          reply if attachment is None else mask_document(reply), now_utc)
     commit()
-    return ChatReply(reply, proposal_id, done.chart if done is not None else None)
+    return ChatReply(reply, proposal_id, done.chart if done is not None else None, main=main,
+                     details=done.premises if done is not None else "",
+                     caption=done.caption if done is not None else None)

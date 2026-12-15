@@ -304,7 +304,8 @@ def render(stats: list[AssetStats], errors: list[str]) -> tuple[str, str]:
     return body, premises
 
 
-def analyze(tickers: list[str], client: Client | None = None) -> tuple[str, str]:
+def collect(tickers: list[str], client: Client | None = None) -> tuple[list[AssetStats], list[str]]:
+    """Busca cada ticker: (estatísticas, mensagens de erro já em português)."""
     client = client or default_client()
     stats: list[AssetStats] = []
     errors: list[str] = []
@@ -320,4 +321,8 @@ def analyze(tickers: list[str], client: Client | None = None) -> tuple[str, str]
             break
         except MarketDataError as err:
             errors.append(f"{norm[0]}: {err}.")
-    return render(stats, errors)
+    return stats, errors
+
+
+def analyze(tickers: list[str], client: Client | None = None) -> tuple[str, str]:
+    return render(*collect(tickers, client))
