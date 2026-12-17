@@ -548,11 +548,12 @@ def test_sync_refuses_while_another_sync_runs(cli_runner, db_path, use_fake):
     assert r.exit_code == 3 and "outro sync já está em execução" in r.stderr
 
 
-def _snapshot(path, account_id, day, cents, source="pluggy"):
+def _snapshot(path, account_id, day, cents, source="pluggy", captured_at=None):
     conn = connect(path)
     conn.execute(
         "insert into account_snapshots(account_id, date, balance_cents, captured_at, source)"
-        " values (?, ?, ?, 'x', ?)", (account_id, day, cents, source))
+        " values (?, ?, ?, ?, ?)",
+        (account_id, day, cents, captured_at or f"{day}T18:00:00+00:00", source))
     conn.commit()
     conn.close()
 
@@ -567,7 +568,7 @@ def _data(path):
         conn.close()
 
 
-def test_cli_saldo_em_json_reconstructs_and_is_read_only(cli_runner, db_path):
+def test_cli_saldo_em_json_is_transparent_and_read_only(cli_runner, db_path):
     _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)],
           txs=[("2026-11-05", "mercado", -2500)])
     _snapshot(db_path, 1, "2026-11-06", 100000)
@@ -575,24 +576,52 @@ def test_cli_saldo_em_json_reconstructs_and_is_read_only(cli_runner, db_path):
     res = cli_runner.invoke(app, ["saldo-em", "2026-11-04", "--json"])
     assert res.exit_code == 0, res.output
     out = json.loads(res.stdout)
-    assert out["date"] == "2026-11-04" and out["investments"] == []
+    assert (out["date"], out["official"], out["max_stale_days"]) == ("2026-11-04", False, 7)
+    assert out["investments"] == [] and out["cards"] == [] and len(out["notes"]) == 2
     [acc] = out["accounts"]
-    assert (acc["name"], acc["balance_cents"], acc["source"], acc["as_of"]) == (
-        "Corrente", 102500, "reconstruido", "2026-11-06")
+    assert (acc["name"], acc["balance_cents"], acc["range_cents"], acc["source"], acc["as_of"],
+            acc["stale_days"], acc["captured_at"], acc["captured_at_local"]) == (
+        "Corrente", 102500, None, "reconstruido", "2026-11-06", 2,
+        "2026-11-06T18:00:00+00:00", "2026-11-06T15:00")
+    assert acc["warnings"][0].startswith("estimativa, não é saldo do banco")
     assert _data(db_path) == before
 
 
-def test_cli_saldo_em_text_warns_when_not_snapshot(cli_runner, db_path):
+def test_cli_saldo_em_text_labels_and_warnings(cli_runner, db_path):
     _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)])
-    _snapshot(db_path, 1, "2026-11-01", 4200, source="ofx")
+    _snapshot(db_path, 1, "2026-11-01", 4200, source="ofx", captured_at="2026-11-01")
     res = cli_runner.invoke(app, ["saldo-em", "2026-11-03"])
     assert res.exit_code == 0, res.output
     assert "Saldos em 03/11/2026" in res.stdout
-    assert "R$ 42,00" in res.stdout and "01/11/2026" in res.stdout
-    assert "Atenção:" in res.stdout
+    assert "R$ 42,00" in res.stdout and "saldo antigo, de 01/11/2026 (2 dia(s) antes)" in res.stdout
+    assert "- não é o saldo da data" in res.stdout
+    assert "Atenção: Nenhum valor aqui é o saldo oficial" in res.stdout
+    assert "Conta conjunta" in res.stdout
     res = cli_runner.invoke(app, ["saldo-em", "2026-11-01"])
-    assert "saldo do dia (ofx)" in res.stdout and "Atenção:" not in res.stdout
+    assert "extrato OFX do dia, sem hora" in res.stdout
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-03", "--max-dias", "1"])
+    assert "R$ 42,00" not in res.stdout and "valor omitido" in res.stdout
 
+
+def test_cli_saldo_em_range_and_cards(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)],
+          txs=[("2026-11-06", "salario", 5000)])
+    _snapshot(db_path, 1, "2026-11-06", 100000)
+    conn = connect(db_path)
+    conn.execute(
+        "insert into accounts(account_key, type, subtype, name, number_tail, balance_cents,"
+        " updated_at) values ('manual:Cartao', 'CREDIT', 'CREDIT_CARD', 'Cartao', '', 0, 'x')")
+    conn.commit()
+    conn.close()
+    _snapshot(db_path, 2, "2026-11-05", 3000)
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-05"])
+    assert res.exit_code == 0, res.output
+    assert "entre R$ 950,00 e R$ 1.000,00" in res.stdout and "ESTIMATIVA" in res.stdout
+    assert "Cartões (dívida, não é saldo de conta):" in res.stdout
+    out = json.loads(cli_runner.invoke(app, ["saldo-em", "2026-11-05", "--json"]).stdout)
+    assert [a["name"] for a in out["accounts"]] == ["Corrente"]
+    assert [c["name"] for c in out["cards"]] == ["Cartao"]
+    assert out["accounts"][0]["range_cents"] == [95000, 100000]
 
 @pytest.mark.parametrize("arg,msg", [("31/12/2026", "AAAA-MM-DD"), ("2026-11-08", "ainda não chegou")])
 def test_cli_saldo_em_rejects_bad_or_future_date(cli_runner, db_path, arg, msg):

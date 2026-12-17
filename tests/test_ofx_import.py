@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fin.ofx_import import ImportReport, import_ofx, parse_statement, preview
+from fin.ofx_import import ImportReport, _asof, import_ofx, parse_statement, preview
 
 OFX = Path(__file__).parent / "fixtures" / "ofx"
 BRADESCO = OFX / "bradesco_v1_latin1.ofx"
@@ -184,6 +184,8 @@ def _ofx_snaps(conn):
 def test_ledger_balance_writes_ofx_snapshot_on_dtasof(conn):
     import_ofx(conn, BRADESCO, new_account_name="Bradesco manual")
     assert _ofx_snaps(conn) == [("2026-11-05", 144176, "ofx")]
+    # DTASOF só com data: captured_at fica só a data (hora desconhecida), não a hora da importação
+    assert conn.execute("SELECT captured_at FROM account_snapshots").fetchone()[0] == "2026-11-05"
     import_ofx(conn, BRADESCO, new_account_name="Bradesco manual")  # reimportar não duplica
     assert _ofx_snaps(conn) == [("2026-11-05", 144176, "ofx")]
 
@@ -220,4 +222,41 @@ def test_preview_writes_no_snapshot(conn):
     conn.execute("DELETE FROM account_snapshots")
     acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
     preview(conn, parse_statement(INTER.read_bytes(), INTER.name), acc)
+    assert _ofx_snaps(conn) == []
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("20261105", ("2026-11-05", "2026-11-05")),
+    ("20261231120000[-3:BRT]", ("2026-12-31", "2026-12-31T15:00:00+00:00")),
+    ("20270101013000[0:GMT]", ("2026-12-31", "2027-01-01T01:30:00+00:00")),   # 22:30 em SP
+    ("20270101013000.000[+0:UTC]", ("2026-12-31", "2027-01-01T01:30:00+00:00")),
+    ("20261231235959", ("2026-12-31", "2027-01-01T02:59:59+00:00")),         # sem fuso: local
+    ("20261231000000[-3:BRT]", ("2026-12-31", "2026-12-31")),                # meia-noite: sem hora
+    ("lixo", None),
+])
+def test_dtasof_timezone(raw, expected):
+    assert _asof(raw) == expected
+
+
+def test_dtasof_with_utc_timezone_moves_snapshot_to_local_day(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    f = tmp_path / "gmt.ofx"
+    f.write_bytes(raw.replace("<DTASOF>20261105</DTASOF>",
+                              "<DTASOF>20261106013000[0:GMT]</DTASOF>").encode("utf-8"))
+    import_ofx(conn, f, new_account_name="S")
+    row = conn.execute("SELECT date, captured_at FROM account_snapshots").fetchone()
+    assert tuple(row) == ("2026-11-05", "2026-11-06T01:30:00+00:00")
+
+
+def test_credit_card_statement_writes_no_snapshot(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    card = (raw.replace("BANKMSGSRSV1", "CREDITCARDMSGSRSV1")
+               .replace("STMTTRNRS", "CCSTMTTRNRS").replace("STMTRS", "CCSTMTRS")
+               .replace("<BANKACCTFROM><BANKID>0077</BANKID><ACCTID>98765</ACCTID>"
+                        "<ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>",
+                        "<CCACCTFROM><ACCTID>98765</ACCTID></CCACCTFROM>"))
+    f = tmp_path / "cartao.ofx"
+    f.write_bytes(card.encode("utf-8"))
+    assert parse_statement(f.read_bytes(), f.name).card
+    import_ofx(conn, f, new_account_name="Cartão manual")
     assert _ofx_snaps(conn) == []

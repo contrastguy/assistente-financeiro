@@ -24,12 +24,12 @@ import io
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ofxtools.Parser import OFXTree
 
-from fin.normalize import to_cents
+from fin.normalize import LOCAL_TZ, to_cents
 from fin.reconcile import reconcile
 from fin.sync_accounts import save_account_snapshot
 
@@ -48,6 +48,30 @@ class Statement:
     acct_id: str | None         # número da conta ou cartão escrito no arquivo
     card: bool                  # fatura de cartão (CCSTMTRS)
     balance_date: str | None = None  # LEDGERBAL/DTASOF (AAAA-MM-DD local), data do saldo
+    balance_at: str | None = None    # instante do saldo em UTC ISO; só a data (AAAA-MM-DD) = hora
+                                     # não informada no arquivo
+
+
+_DTASOF_RE = re.compile(
+    r"(\d{8})(?:(\d{6})(?:\.\d+)?)?\s*(?:\[\s*([+-]?\d{1,2}(?:\.\d+)?)(?::[^\]]*)?\])?")
+
+
+def _asof(raw: str) -> tuple[str, str] | None:
+    """(data local, instante) de um DTASOF. Com fuso explícito ([-3:BRT], [0:GMT]), converte
+    para America/Sao_Paulo antes de tirar a data. Sem fuso, a hora é local, como em DTPOSTED.
+    Só data, ou meia-noite exata, não diz a hora do saldo (00:00 pode ser 'início' ou 'fim' do
+    dia, depende do banco): fica a data escrita e o instante vira só essa data."""
+    m = _DTASOF_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    day = datetime.strptime(m[1], "%Y%m%d")
+    if not m[2] or m[2] == "000000":
+        return day.date().isoformat(), day.date().isoformat()
+    naive = datetime.strptime(m[1] + m[2], "%Y%m%d%H%M%S")
+    tz = timezone(timedelta(hours=float(m[3]))) if m[3] else LOCAL_TZ
+    at = naive.replace(tzinfo=tz)
+    return (at.astimezone(LOCAL_TZ).date().isoformat(),
+            at.astimezone(timezone.utc).isoformat(timespec="seconds"))
 
 
 def _decode_sgml(raw: bytes) -> bytes:
@@ -112,17 +136,17 @@ def parse_statement(raw: bytes, name: str = "arquivo.ofx") -> Statement:
             bal = to_cents(bal_text.replace(",", "."))
         except Exception:
             bal = None
-    bal_date = None
+    bal_date = bal_at = None
     raw_asof = _text(root, ".//LEDGERBAL/DTASOF") if root.find(".//LEDGERBAL/DTASOF") is not None else None
     if bal is not None and raw_asof:
-        try:  # mesma regra de DTPOSTED: a data local escrita no arquivo, sem converter fuso
-            bal_date = datetime.strptime(raw_asof[:8], "%Y%m%d").date().isoformat()
+        try:
+            bal_date, bal_at = _asof(raw_asof) or (None, None)
         except ValueError:
-            bal_date = None
+            bal_date = bal_at = None
     card = root.find(".//CCSTMTRS") is not None
     source = root.find(".//CCACCTFROM" if card else ".//BANKACCTFROM")
     return Statement(out, bal, _text(source, "ACCTID") if source is not None else None, card,
-                     bal_date)
+                     bal_date, bal_at)
 
 
 def _external_ids(account_id: int, txs) -> list[str]:
@@ -200,10 +224,12 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
         else:
             skipped += 1
 
-    # E9.0: saldo do extrato vira foto do dia dele (sem LEDGERBAL com data, sem foto)
-    if statement.balance_cents is not None and statement.balance_date:
+    # E9.0: saldo do extrato vira foto do dia dele (sem LEDGERBAL com data, sem foto). Fatura de
+    # cartão (CCSTMTRS) não vira foto: o sinal do LEDGERBAL de cartão varia por banco e o valor é
+    # dívida, não saldo de conta. captured_at = instante do DTASOF (ou só a data, se sem hora).
+    if statement.balance_cents is not None and statement.balance_date and not statement.card:
         save_account_snapshot(conn, account_id, statement.balance_date, statement.balance_cents,
-                              datetime.now(timezone.utc).isoformat(timespec="seconds"), "ofx")
+                              statement.balance_at or statement.balance_date, "ofx")
     reconcile(conn, account_id)
     duplicates = 0
     if new_ids:

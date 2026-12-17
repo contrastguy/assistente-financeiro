@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from fin.normalize import fold
+from fin.normalize import LOCAL_TZ, fold
 
 # Nomes legiveis; spending compara via fold (sem maiusculas/acentos) com a categoria efetiva.
 # Pluggy (https://docs.pluggy.ai/docs/transaction-categories ; GET /categories):
@@ -95,65 +95,169 @@ def balances(conn: sqlite3.Connection) -> list[dict]:
 
 # --- saldo numa data (E9.0, para o IR) -----------------------------------------------------
 
+# Nenhum número daqui é "o saldo oficial do banco no fim do dia": a foto da Pluggy é lida numa
+# hora do dia (captura parcial), o OFX traz a hora que o banco escreveu (ou nenhuma) e o resto é
+# estimativa ou foto antiga. Cada valor sai com a hora da captura, a distância em dias e avisos.
+STALE_DAYS = 7  # padrão de `fin saldo-em --max-dias`: foto mais distante que isso não vira valor
+
+
 @dataclass(frozen=True)
 class BalanceOn:
-    cents: int
-    source: str   # 'foto' (do próprio dia) | 'reconstruido' | 'anterior'
-    as_of: str    # data da foto usada (AAAA-MM-DD)
-    origin: str   # de onde veio a foto: 'pluggy' | 'ofx'
+    cents: int | None        # None = sem valor confiável (ver range_cents e warnings)
+    source: str              # 'foto' (do próprio dia) | 'reconstruido' | 'anterior'
+    as_of: str               # data da foto usada (AAAA-MM-DD)
+    origin: str              # de onde veio a foto: 'pluggy' | 'ofx'
+    captured_at: str         # como gravado: UTC ISO; só a data (AAAA-MM-DD) = hora desconhecida
+    stale_days: int          # dias entre a data pedida e a da foto usada
+    range_cents: tuple[int, int] | None = None  # (mín, máx) quando só dá para dar uma faixa
+    warnings: tuple[str, ...] = ()
 
 
 # Só conta corrente e poupança: nelas o saldo anda junto com as transações. Cartão não.
 _RECONSTRUCTABLE = ("CHECKING_ACCOUNT", "SAVINGS_ACCOUNT")
 
 
-def balance_on(conn: sqlite3.Connection, account_id: int, day: date | str) -> BalanceOn | None:
-    """Saldo da conta no fim do dia `day`:
-    1. foto do próprio dia -> 'foto';
-    2. senão (corrente/poupança), a próxima foto menos as transações entre as duas datas
-       (depois de `day` até o dia da foto, inclusive; só POSTED e sem duplicata) -> 'reconstruido';
-    3. senão, a última foto antes -> 'anterior' (com a data dela em `as_of`);
-    4. sem foto nenhuma que sirva -> None."""
-    d = day.isoformat() if isinstance(day, date) else date.fromisoformat(day).isoformat()
-    snap = ("SELECT date, balance_cents, source FROM account_snapshots"
+def _br(iso_day: str) -> str:
+    return f"{iso_day[8:10]}/{iso_day[5:7]}/{iso_day[:4]}"
+
+
+def captured_local(captured_at: str | None) -> str | None:
+    """Hora local (AAAA-MM-DDTHH:MM, America/Sao_Paulo) da captura; None se a hora não é conhecida."""
+    if not captured_at or len(captured_at) == 10:
+        return None
+    dt = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(LOCAL_TZ)
+    return dt.strftime("%Y-%m-%dT%H:%M")
+
+
+def _capture_note(origin: str, as_of: str, captured_at: str) -> str:
+    when = captured_local(captured_at)
+    hour = f"às {when[11:]} de {_br(when[:10])}" if when else f"em {_br(as_of)}, hora não informada"
+    if origin == "ofx":
+        return f"saldo do extrato OFX {hour}" + (
+            "" if when else " (pode ser o início ou o fim do dia, depende do banco)")
+    return (f"captura parcial: saldo lido na Pluggy {hour}; movimentos depois desse horário"
+            " não estão no valor")
+
+
+def balance_on(conn: sqlite3.Connection, account_id: int, day: date | str,
+               max_stale_days: int = STALE_DAYS) -> BalanceOn | None:
+    """Saldo da conta na data `day`, sempre com a origem à vista:
+    1. foto do próprio dia -> 'foto' (captura parcial do dia; não é o saldo de fim de dia);
+    2. senão (corrente/poupança), estimativa pela próxima foto (até `max_stale_days` depois):
+       foto menos as transações POSTED sem duplicata dos dias entre as datas. As do próprio dia
+       da foto não têm hora: se existirem, não dá para saber se entraram antes da captura, e o
+       resultado vira uma faixa (`range_cents`, `cents` None) em vez de um número;
+    3. senão, a última foto antes (até `max_stale_days` antes) -> 'anterior'; mais antiga que o
+       limite, sai sem valor (`cents` None) e com o aviso;
+    4. sem foto nenhuma -> None."""
+    d_day = day if isinstance(day, date) else date.fromisoformat(day)
+    d = d_day.isoformat()
+    snap = ("SELECT date, balance_cents, source, captured_at FROM account_snapshots"
             " WHERE account_id = ? AND date {} ? ORDER BY date {} LIMIT 1")
     row = conn.execute(snap.format("=", "ASC"), (account_id, d)).fetchone()
     if row is not None:
-        return BalanceOn(row[1], "foto", row[0], row[2])
+        return BalanceOn(row[1], "foto", row[0], row[2], row[3], 0,
+                         warnings=(_capture_note(row[2], row[0], row[3]),))
+    notes: list[str] = []
     acc = conn.execute("SELECT subtype FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if acc is not None and acc[0] in _RECONSTRUCTABLE:
         nxt = conn.execute(snap.format(">", "ASC"), (account_id, d)).fetchone()
         if nxt is not None:
-            moved = conn.execute(
-                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions"
-                " WHERE account_id = ? AND duplicate_of IS NULL AND status = 'POSTED'"
-                "   AND date > ? AND date <= ?", (account_id, d, nxt[0])).fetchone()[0]
-            return BalanceOn(nxt[1] - moved, "reconstruido", nxt[0], nxt[2])
+            gap = (date.fromisoformat(nxt[0]) - d_day).days
+            if gap > max_stale_days:
+                notes.append(f"a foto seguinte ({_br(nxt[0])}) está {gap} dias depois, acima do"
+                             f" limite de {max_stale_days}: não foi usada para estimar")
+            else:
+                return _reconstruct(conn, account_id, d, nxt, gap)
     prev = conn.execute(snap.format("<", "DESC"), (account_id, d)).fetchone()
-    if prev is not None:
-        return BalanceOn(prev[1], "anterior", prev[0], prev[2])
-    return None
+    if prev is None:
+        return None
+    gap = (d_day - date.fromisoformat(prev[0])).days
+    if gap > max_stale_days:
+        notes.append(f"a última foto é de {_br(prev[0])}, {gap} dias antes da data (limite de"
+                     f" {max_stale_days}): valor omitido")
+        return BalanceOn(None, "anterior", prev[0], prev[2], prev[3], gap, warnings=tuple(notes))
+    notes += [f"não é o saldo da data: é o último saldo conhecido antes dela, de {_br(prev[0])}"
+              f" ({gap} dia(s) antes); movimentos depois dele não entram",
+              _capture_note(prev[2], prev[0], prev[3])]
+    return BalanceOn(prev[1], "anterior", prev[0], prev[2], prev[3], gap, warnings=tuple(notes))
 
 
-def balances_on(conn: sqlite3.Connection, day: date) -> list[dict]:
-    """Saldo de cada conta em `day` (visíveis hoje ou com alguma foto), com a origem."""
+def _reconstruct(conn: sqlite3.Connection, account_id: int, d: str, nxt, gap: int) -> BalanceOn:
+    ok = "account_id = ? AND duplicate_of IS NULL AND status = 'POSTED'"
+    between = conn.execute(
+        f"SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE {ok}"
+        " AND date > ? AND date < ?", (account_id, d, nxt[0])).fetchone()[0]
+    pos, neg = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN amount_cents > 0 THEN amount_cents END), 0),"
+        "       COALESCE(SUM(CASE WHEN amount_cents < 0 THEN amount_cents END), 0)"
+        f" FROM transactions WHERE {ok} AND date = ?", (account_id, nxt[0])).fetchone()
+    pending = conn.execute(
+        "SELECT count(*) FROM transactions WHERE account_id = ? AND duplicate_of IS NULL"
+        " AND status = 'PENDING' AND date > ? AND date <= ?", (account_id, d, nxt[0])).fetchone()[0]
+    base = nxt[1] - between
+    notes = [f"estimativa, não é saldo do banco: foto de {_br(nxt[0])} menos as transações"
+             " importadas dos dias entre as datas; transação faltando muda o valor",
+             _capture_note(nxt[2], nxt[0], nxt[3])]
+    if pending:
+        notes.append(f"{pending} transação(ões) pendente(s) no período ficou(aram) fora da conta")
+    if pos or neg:
+        notes.append(f"há movimentos em {_br(nxt[0])}, o dia da foto, sem hora: não dá para saber"
+                     " se vieram antes ou depois da captura, então o saldo é uma faixa")
+        return BalanceOn(None, "reconstruido", nxt[0], nxt[2], nxt[3], gap,
+                         (base - pos, base - neg), tuple(notes))
+    return BalanceOn(base, "reconstruido", nxt[0], nxt[2], nxt[3], gap, warnings=tuple(notes))
+
+
+def balances_on(conn: sqlite3.Connection, day: date,
+                max_stale_days: int = STALE_DAYS) -> list[dict]:
+    """Saldo de cada conta em `day` (visíveis hoje ou com alguma foto), com origem e avisos.
+    Cartão sai marcado (`is_card`): o valor é dívida, não saldo de conta. O valor é sempre o da
+    conta inteira; `share_pct` é o peso de gastos cadastrado (`set_account_share`), que pode não
+    ser a fração de propriedade para o IR: `share_cents` é só referência."""
+    weights = account_weights(conn)
     rows = conn.execute(
         f"SELECT a.id, a.name, a.type, a.subtype FROM accounts a WHERE {_VISIBLE}"
         " OR EXISTS (SELECT 1 FROM account_snapshots s WHERE s.account_id = a.id)"
         " ORDER BY a.type, a.name, a.id").fetchall()
     out = []
     for r in rows:
-        b = balance_on(conn, r["id"], day)
-        out.append({"id": r["id"], "name": r["name"], "type": r["type"], "subtype": r["subtype"],
-                    "balance_cents": b.cents if b else None, "source": b.source if b else None,
-                    "as_of": b.as_of if b else None, "origin": b.origin if b else None})
+        b = balance_on(conn, r["id"], day, max_stale_days)
+        is_card = r["type"] == "CREDIT"
+        warnings = list(b.warnings) if b else []
+        if is_card:
+            warnings.insert(0, "cartão de crédito: o valor é a dívida/fatura, não saldo de conta")
+        share = weights.get(r["id"])
+        share_cents = None
+        if share is not None and not is_card:
+            warnings.append(f"conta marcada com peso de gastos {share}%: o valor é o da conta"
+                            " inteira; confirme a sua fração de propriedade para o IR")
+            if b and b.cents is not None:
+                share_cents = round(b.cents * share / 100)
+        out.append({
+            "id": r["id"], "name": r["name"], "type": r["type"], "subtype": r["subtype"],
+            "is_card": is_card,
+            "balance_cents": b.cents if b else None,
+            "range_cents": list(b.range_cents) if b and b.range_cents else None,
+            "source": b.source if b else None, "as_of": b.as_of if b else None,
+            "origin": b.origin if b else None,
+            "captured_at": b.captured_at if b else None,
+            "captured_at_local": captured_local(b.captured_at) if b else None,
+            "stale_days": b.stale_days if b else None,
+            "share_pct": share if not is_card else None, "share_cents": share_cents,
+            "warnings": warnings,
+        })
     return out
 
 
-def investments_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+def investments_on(conn: sqlite3.Connection, day: date,
+                   max_stale_days: int = STALE_DAYS) -> list[dict]:
     """Investimentos em `day`: a última foto de cada um até a data ('foto' se for do próprio
-    dia, senão 'anterior'). Como em `investments_summary`, só entra o investimento cuja última
-    foto é a mesma da última coleta do item até a data: o que foi resgatado antes some."""
+    dia, senão 'anterior', sem valor se passar de `max_stale_days`). Como em
+    `investments_summary`, só entra o investimento cuja última foto é a mesma da última coleta do
+    item até a data: o que foi resgatado antes some. A foto de investimento não guarda hora."""
     d = day.isoformat()
     rows = conn.execute("""
         SELECT v.id, v.name, v.type, v.subtype, s.date AS as_of, s.balance_cents
@@ -165,7 +269,23 @@ def investments_on(conn: sqlite3.Connection, day: date) -> list[dict]:
                            JOIN investments w ON w.id = s3.investment_id
                           WHERE w.item_id = v.item_id AND s3.date <= :d)
          ORDER BY v.type, v.name, v.id""", {"d": d}).fetchall()
-    return [dict(r) | {"source": "foto" if r["as_of"] == d else "anterior"} for r in rows]
+    out = []
+    for r in rows:
+        gap = (day - date.fromisoformat(r["as_of"])).days
+        item = dict(r) | {"source": "foto" if gap == 0 else "anterior", "stale_days": gap,
+                          "captured_at": None, "captured_at_local": None}
+        if gap == 0:
+            item["warnings"] = [f"foto da Pluggy de {_br(r['as_of'])}, sem hora: o valor de mercado"
+                                " pode mudar ao longo do dia; confira no informe do banco"]
+        elif gap > max_stale_days:
+            item["balance_cents"] = None
+            item["warnings"] = [f"a última foto é de {_br(r['as_of'])}, {gap} dias antes da data"
+                                f" (limite de {max_stale_days}): valor omitido"]
+        else:
+            item["warnings"] = [f"não é o valor da data: é a última foto antes dela, de"
+                                f" {_br(r['as_of'])} ({gap} dia(s) antes)"]
+        out.append(item)
+    return out
 
 
 def spending(conn: sqlite3.Connection, month: str) -> list[dict]:

@@ -502,22 +502,58 @@ def saldo(json_out: JsonOpt = False) -> None:
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def _balance_origin(r: dict) -> str:
-    """Como o número foi obtido, em palavras (o usuário precisa saber se é foto ou estimativa)."""
-    when = br_date(r["as_of"]) if r.get("as_of") else ""
-    return {
-        "foto": f"saldo do dia ({r.get('origin') or 'pluggy'})",
-        "reconstruido": f"calculado: saldo de {when} menos as transações até lá",
-        "anterior": f"último saldo antes da data, de {when}",
-    }.get(r.get("source"), "sem saldo registrado")
+def _balance_label(r: dict) -> str:
+    """Rótulo curto de como o número foi obtido; os detalhes vão nos avisos abaixo da linha."""
+    src, when = r.get("source"), r.get("captured_at_local")
+    if src == "foto":
+        if r.get("origin") == "ofx":
+            return "extrato OFX do dia" + (f", {when[11:]}" if when else ", sem hora")
+        if r.get("captured_at_local") is None and r.get("captured_at") is None:
+            return "foto do dia (sem hora)"
+        return "captura parcial do dia" + (f", {when[11:]}" if when else "")
+    if src == "reconstruido":
+        return "ESTIMATIVA"
+    if src == "anterior":
+        return f"saldo antigo, de {br_date(r['as_of'])} ({r['stale_days']} dia(s) antes)"
+    return "sem saldo registrado"
+
+
+def _balance_value(r: dict) -> str:
+    if r.get("balance_cents") is not None:
+        return format_brl(r["balance_cents"])
+    if r.get("range_cents"):
+        lo, hi = r["range_cents"]
+        return f"entre {format_brl(lo)} e {format_brl(hi)}"
+    return "-"
+
+
+_SALDO_EM_NOTES = (
+    "Nenhum valor aqui é o saldo oficial do banco no fim do dia: confira no informe de"
+    " rendimentos ou no extrato antes de declarar.",
+    "Conta conjunta: o valor é o da conta inteira; declare só a sua parte.",
+)
+
+
+def _echo_balance_rows(rows: list[dict]) -> None:
+    for r in rows:
+        typer.echo(f"  {r['name']:<28} {_balance_value(r):>16}  {_balance_label(r)}")
+        if r.get("share_cents") is not None:
+            typer.echo(f"      sua parte pelo peso de gastos ({r['share_pct']}%):"
+                       f" {format_brl(r['share_cents'])} (confirme)")
+        for w in r.get("warnings") or ():
+            typer.echo(f"      - {w}")
 
 
 @app.command("saldo-em")
 def saldo_em(
     data: Annotated[str, typer.Argument(help="Data AAAA-MM-DD (ex.: 2026-12-31).")],
+    max_dias: Annotated[int, typer.Option(
+        "--max-dias", min=0,
+        help="Distância máxima, em dias, da foto usada; além disso o valor é omitido.")
+    ] = queries.STALE_DAYS,
     json_out: JsonOpt = False,
 ) -> None:
-    """Saldo de cada conta e investimento numa data (ex.: 31/12 para o IR), com a origem."""
+    """Saldo de cada conta e investimento numa data (ex.: 31/12 para o IR), com origem e avisos."""
     with _errors():
         if not _DATE_RE.fullmatch(data):
             raise ValueError(f"data inválida: {data!r}; use AAAA-MM-DD.")
@@ -525,25 +561,28 @@ def saldo_em(
         if day > _today():
             raise ValueError(f"{br_date(data)} ainda não chegou.")
         with _open(load_db_path()) as conn:
-            accounts = queries.balances_on(conn, day)
-            invs = queries.investments_on(conn, day)
+            rows = queries.balances_on(conn, day, max_dias)
+            invs = queries.investments_on(conn, day, max_dias)
+    accounts = [r for r in rows if not r["is_card"]]
+    cards = [r for r in rows if r["is_card"]]
     if json_out:
-        return _print_json({"date": data, "accounts": accounts, "investments": invs})
+        return _print_json({"date": data, "official": False, "max_stale_days": max_dias,
+                            "accounts": accounts, "cards": cards, "investments": invs,
+                            "notes": list(_SALDO_EM_NOTES)})
     typer.echo(f"Saldos em {br_date(data)}")
     typer.echo("Contas:")
     if not accounts:
         typer.echo("  Nenhuma conta.")
-    for r in accounts:
-        value = format_brl(r["balance_cents"]) if r["balance_cents"] is not None else "-"
-        typer.echo(f"  {r['name']:<28} {value:>16}  {_balance_origin(r)}")
+    _echo_balance_rows(accounts)
+    if cards:
+        typer.echo("Cartões (dívida, não é saldo de conta):")
+        _echo_balance_rows(cards)
     typer.echo("Investimentos:")
     if not invs:
         typer.echo("  Nenhum investimento com saldo registrado até a data.")
-    for r in invs:
-        typer.echo(f"  {r['name']:<28} {format_brl(r['balance_cents']):>16}  {_balance_origin(r)}")
-    if any(r["source"] not in ("foto", None) for r in [*accounts, *invs]):
-        typer.echo("Atenção: só 'saldo do dia' é o número do banco naquela data; confira os"
-                   " outros no extrato antes de declarar.")
+    _echo_balance_rows(invs)
+    for note in _SALDO_EM_NOTES:
+        typer.echo(f"Atenção: {note}")
 
 
 @app.command()
