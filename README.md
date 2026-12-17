@@ -75,7 +75,9 @@ No fim de cada coleta o `run-sync` roda `fin backup --diario`: 1 cópia por dia 
 - **RPO de até ~24 h:** o que entrar no banco depois da cópia do dia só vai para o backup do dia seguinte (mais, se o PC ficar desligado).
 - Disco ausente, cheio ou **trocado** (a pasta tem um marcador `.fin-backup-id`; outro disco com a mesma letra não recebe backup) não derruba o sync: aparece em `fin status` e `/status`, com no máximo 1 aviso por semana no Telegram. Se trocou de disco de propósito: `fin backup --diario --novo-disco`.
 - O `fin vigia` avisa (no máximo 1 vez por semana) se o último backup tiver mais de 48 h, mesmo que o `fin backup` nem esteja rodando.
-- Para restaurar: pare o bot e a tarefa, copie o `fin-AAAA-MM-DD.db` escolhido sobre o `fin.db` (apague `fin.db-wal` e `fin.db-shm` antes) e rode `fin status`.
+- Arquivo do dia que não passa na conferência vira `fin-AAAA-MM-DD.db.<carimbo>.bad` e a cópia é refeita. Ficam no máximo 3 `.bad`, nenhum com mais de 30 dias.
+- Para restaurar: pare o bot e a tarefa, copie o `fin-AAAA-MM-DD.db` escolhido sobre o `fin.db` (apague `fin.db-wal` e `fin.db-shm` antes) e rode `fin status`. Faça isso com o **mesmo usuário do Windows que roda a tarefa agendada** ou num **prompt elevado** (Administrador): quando o `fin backup` cria a pasta, só esse usuário, SYSTEM e Administradores têm acesso a ela.
+- Estado do backup em JSON: `fin backup --json` (chave `backup`). O `fin status --json` também traz essa chave, mas em cada conexão: sem nenhuma conexão a lista vem vazia, sem o estado do backup.
 
 ## Telegram
 

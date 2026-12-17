@@ -457,13 +457,13 @@ def test_prune_counts_failures_and_daily_backup_shows_a_note(conn, tmp_path, mon
     assert out.removed == [] and out.failures > 0
     monkeypatch.setattr(type(dest), "unlink", real)
 
-    monkeypatch.setattr(backup, "prune", lambda d, t: PruneResult(["x"], 2))
+    monkeypatch.setattr(backup, "prune", lambda *a, **k: PruneResult(["x"], 2))
     _add_run(conn)
     r = daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY, now_utc=NOW)
     assert r.status == "ok" and r.prune_failures == 2
     note = "a retenção não conseguiu apagar 2 arquivo(s) na pasta de backup"
     assert _state(conn, "backup_note") == note and f"Nota do backup: {note}" in describe(conn, NOW)
-    monkeypatch.setattr(backup, "prune", lambda d, t: PruneResult([], 0))
+    monkeypatch.setattr(backup, "prune", lambda *a, **k: PruneResult([], 0))
     daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY + timedelta(days=1),
                  now_utc=NOW + timedelta(days=1))
     assert _state(conn, "backup_note") is None  # some quando a retenção volta a funcionar
@@ -610,3 +610,124 @@ def test_cli_novo_disco(cli_db, tmp_path):
     r = runner.invoke(app, ["backup", "--diario", "--novo-disco", "--destino", str(tmp_path / "b")])
     assert r.exit_code == 0 and "Backup de hoje gravado" in r.stdout
     assert runner.invoke(app, ["backup", "--novo-disco"]).exit_code == 1
+
+
+# ---------------------------------------------------------------- corretivo T3 (fix2)
+
+def test_b1_prune_keeps_at_most_3_bad_files_none_older_than_30_days(tmp_path, monkeypatch):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    now = NOW.timestamp()
+    stamps = [NOW - timedelta(days=d) for d in (1, 2, 31, 3, 40)]
+    names = [f"fin-2026-12-{i + 1:02d}.db.{s:%Y%m%dT%H%M%S}.bad" for i, s in enumerate(stamps)]
+    for n in names + ["outro.bad", "fin-2026-12-01.db.20261399T000000.bad"]:
+        _touch(dest, n)
+    out = prune(dest, TODAY, now)
+    # ficam os 3 mais novos (1, 2 e 3 dias); 31 e 40 dias saem (4º e 5º, e velhos)
+    assert out == PruneResult(sorted([names[2], names[4]]), 0)
+    assert _names(dest) == sorted([names[0], names[1], names[3], "outro.bad",
+                                   "fin-2026-12-01.db.20261399T000000.bad"])
+    real = type(dest).unlink
+    monkeypatch.setattr(type(dest), "unlink", lambda self, *a, **k: (_ for _ in ()).throw(
+        PermissionError(13, "Permission denied")))
+    for d in (4, 5):
+        _touch(dest, f"fin-2026-12-0{d}.db.{NOW - timedelta(days=d):%Y%m%dT%H%M%S}.bad")
+    assert prune(dest, TODAY, now).failures == 2  # 5 .bad: os 2 excedentes não saem e contam
+    monkeypatch.setattr(type(dest), "unlink", real)
+
+
+def test_b1_bad_older_than_30_days_goes_even_below_the_cap(tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    young, old = (f"fin-2026-12-0{i}.db.{NOW - timedelta(days=d):%Y%m%dT%H%M%S}.bad"
+                  for i, d in ((1, 29), (2, 31)))
+    _touch(dest, young)
+    _touch(dest, old)
+    assert prune(dest, TODAY, NOW.timestamp()) == PruneResult([old], 0)
+    assert prune(dest, TODAY, NOW.timestamp(), only_tmp=True) == PruneResult([], 0)
+
+
+def test_b1_quarantined_files_are_capped_by_the_daily_backup(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    final = dest / "fin-2026-12-17.db"
+    for h in range(1, 6):
+        final.write_bytes(b"")
+        r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW + timedelta(hours=h))
+        assert r.status == "ok"
+    assert len([n for n in _names(dest) if n.endswith(".bad")]) == 3
+
+
+def test_b2_note_survives_ja_feito_and_failure_and_clears_on_a_clean_new_copy(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "_restrict_acl", lambda p: ["acesso à pasta de backup não restringido (x)"])
+    dest = _first_backup(conn, tmp_path)
+    note = _state(conn, "backup_note")
+    assert note.startswith("acesso à pasta")
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW + timedelta(hours=4))
+    assert r.status == "ja_feito" and _state(conn, "backup_note") == note
+    real = backup._free_bytes
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and _state(conn, "backup_note") == note
+    monkeypatch.setattr(backup, "_free_bytes", real)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1),
+                     now_utc=NOW + timedelta(days=1, hours=1))
+    assert r.status == "ok" and r.notes == [] and _state(conn, "backup_note") is None
+
+
+def test_b3_new_volume_is_saved_before_the_copy_so_a_failed_copy_does_not_block_later_runs(
+        conn, tmp_path, monkeypatch):
+    _first_backup(conn, tmp_path)
+    new = tmp_path / "outro"
+    real = backup._free_bytes
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    r = daily_backup(tmp_path / "fin.db", new, TODAY + timedelta(days=1),
+                     now_utc=NOW + timedelta(days=1), new_volume=True)
+    assert r.status == "falhou" and r.error.endswith("cheio")
+    assert _state(conn, "backup_volume_id") == (new / MARKER).read_text(encoding="ascii")
+    monkeypatch.setattr(backup, "_free_bytes", real)
+    r = daily_backup(tmp_path / "fin.db", new, TODAY + timedelta(days=2), now_utc=NOW + timedelta(days=2))
+    assert r.status == "ok"  # o agendado (sem --novo-disco) segue no disco novo
+
+
+def test_b4_failed_backup_still_removes_old_tmp_files_only(conn, tmp_path, monkeypatch):
+    dest = _first_backup(conn, tmp_path)
+    old_tmp = dest / ".fin-2026-12-10.db.999.tmp"
+    old_tmp.write_bytes(b"x")
+    two_days_ago = NOW.timestamp() - 2 * 24 * 3600
+    os.utime(old_tmp, (two_days_ago, two_days_ago))
+    for i in range(1, 12):
+        _touch(dest, f"fin-2026-11-{i:02d}.db")  # retenção normal teria o que apagar
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and r.pruned == [old_tmp.name]
+    assert not old_tmp.exists() and len([n for n in _names(dest) if n.startswith("fin-2026-11-")]) == 11
+
+
+def test_b4_unverified_destination_is_not_touched(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    (dest / MARKER).write_text("00000000-0000-4000-8000-000000000000", encoding="ascii")
+    old_tmp = dest / ".fin-2026-12-10.db.999.tmp"
+    old_tmp.write_bytes(b"x")
+    os.utime(old_tmp, (0, 0))
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and "não é o do backup" in r.error and old_tmp.exists()
+
+
+def test_b5_cli_failure_without_saved_state_does_not_claim_a_warning(cli_db, tmp_path, monkeypatch):
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(backup, "_record_failure", locked)
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    r = CliRunner().invoke(app, ["backup", "--diario", "--destino", str(tmp_path / "bk")])
+    assert r.exit_code == 0, r.output
+    assert "o estado não foi gravado no banco e nenhum aviso foi enfileirado" in r.stdout
+    assert "já avisado" not in r.stdout and "aviso enfileirado;" not in r.stdout
+
+
+def test_b7_backup_json_exposes_the_state_even_without_connections(cli_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_now_utc", lambda: NOW)
+    r = CliRunner().invoke(app, ["backup", "--diario", "--destino", str(tmp_path / "bk"), "--json"])
+    data = json.loads(r.stdout)
+    assert data["backup"]["last_backup_at"] == "2026-12-17T11:00:00+00:00" and data["backup"]["error"] is None
+    assert json.loads(CliRunner().invoke(app, ["status", "--json"]).stdout) == []  # contrato mantido

@@ -54,6 +54,8 @@ WEEKLY_KEEP = 4
 WARN_EVERY = timedelta(days=7)
 STALE_AFTER = timedelta(hours=48)
 TMP_MAX_AGE_S = 24 * 3600
+BAD_KEEP = 3  # .bad são cópias inteiras do banco: no máximo 3, e nenhum com mais de 30 dias
+BAD_MAX_AGE = timedelta(days=30)
 REASON_MAX = 200
 CHECKPOINT_TIMEOUT_MS = 2000  # o checkpoint segura escritores do bot; não passa disso esperando
 STATE_RETRY_S = 0.5
@@ -67,6 +69,7 @@ NOTE_KEY = "backup_note"
 MARKER = ".fin-backup-id"
 _NAME_RE = re.compile(r"fin-(\d{4}-\d{2}-\d{2})\.db")
 _TMP_RE = re.compile(r"\.fin-\d{4}-\d{2}-\d{2}\.db\.\d+\.tmp")
+_BAD_RE = re.compile(r"fin-\d{4}-\d{2}-\d{2}\.db\.(\d{8}T\d{6})\.bad")  # carimbo UTC da separação
 _HEADER = b"SQLite format 3\x00"
 _GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _ADMINS_SID = "*S-1-5-32-544"  # Administradores, sem depender do idioma do Windows
@@ -227,6 +230,10 @@ def _prepare_dest(conn: sqlite3.Connection, dest_dir: Path, new_volume: bool) ->
         except OSError as exc:
             log.warning("backup: não gravou o marcador %s: %r", marker, exc)
             raise BackupFailed(f"{disk} indisponível ({_exc_reason(exc)})") from None
+    # --novo-disco: o GUID novo vai já para o banco; se a cópia falhar, os backups agendados
+    # seguem neste disco em vez de falhar com "marcador diferente"
+    if new_volume and not _save(conn, "backup_volume_id", lambda c: _set(c, VOLUME_KEY, guid)):
+        raise BackupFailed("o banco não gravou o disco novo; rode de novo com --novo-disco")
     return guid, notes
 
 
@@ -353,16 +360,22 @@ def _save(conn: sqlite3.Connection, what: str, write: Callable[[sqlite3.Connecti
 
 
 def _mark_done(conn: sqlite3.Connection, when: datetime, today: date, guid: str,
-               note: str | None, force: bool) -> None:
+               note: str | None, copied: bool) -> None:
+    """`copied`: cópia nova agora (status ok); False = o arquivo do dia já existia (ja_feito)."""
     last = _parse(_get(conn, LAST_KEY))
-    if force or last is None or last.astimezone(LOCAL_TZ).date() < today:
+    if copied or last is None or last.astimezone(LOCAL_TZ).date() < today:
         _set(conn, LAST_KEY, _iso(when))
     _set(conn, VOLUME_KEY, guid)
     _delete(conn, ERROR_KEY, WARNED_KEY, STALE_WARNED_KEY)  # nova falha volta a avisar na hora
     if note:
         _set(conn, NOTE_KEY, note)
-    else:
+    elif copied:  # só um backup novo sem nota limpa a anterior; ja_feito e falha a preservam
         _delete(conn, NOTE_KEY)
+
+
+def _keep_note(conn: sqlite3.Connection, note: str | None) -> None:
+    if note:
+        _set(conn, NOTE_KEY, note)
 
 
 def _record_failure(conn: sqlite3.Connection, reason: str, today: date, now_utc: datetime) -> bool:
@@ -403,8 +416,10 @@ def daily_backup(db_path: Path, dest_dir: Path | str, today: date, *,
 def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datetime,
            checkpoint_timeout_ms: int, new_volume: bool) -> BackupResult:
     result = BackupResult("falhou")
+    verified = False  # destino conferido (é o disco do backup): só aí mexe em arquivos dele
     try:
         guid, result.notes = _prepare_dest(conn, dest_dir, new_volume)
+        verified = True
         final = dest_dir / backup_name(today)
         done_at, status = now_utc, "ok"
         if final.is_file():  # o segundo sync do dia não copia de novo, se o arquivo está bom
@@ -424,32 +439,49 @@ def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datet
             log.warning("backup: erro inesperado: %r", exc)
         reason = _short(str(exc) if isinstance(exc, BackupFailed) else _exc_reason(exc))
         log.warning("backup do dia falhou: %s", reason)
+        if verified:  # temporário velho de um backup interrompido sai mesmo com falha
+            _apply_prune(result, prune(dest_dir, today, now_utc.timestamp(), only_tmp=True))
+        note = _note(result)
         warned: list[bool] = []
         result.error = reason
-        result.state_saved = _save(conn, "backup_error",
-                                   lambda c: warned.append(_record_failure(c, reason, today, now_utc)))
+
+        def write(c: sqlite3.Connection) -> None:
+            warned.append(_record_failure(c, reason, today, now_utc))
+            _keep_note(c, note)
+
+        result.state_saved = _save(conn, "backup_error", write)
         result.warned = result.state_saved and bool(warned) and warned[-1]
         return result
     result.status, result.path = status, final
-    pruned = prune(dest_dir, today)
+    _apply_prune(result, prune(dest_dir, today, now_utc.timestamp()))
+    note = _note(result)
+    result.state_saved = _save(conn, "last_backup_at", lambda c: _mark_done(
+        c, done_at, today, guid, note, copied=status == "ok"))
+    return result
+
+
+def _apply_prune(result: BackupResult, pruned: PruneResult) -> None:
     result.pruned, result.prune_failures = pruned.removed, pruned.failures
     if pruned.failures:
         result.notes.append(f"a retenção não conseguiu apagar {pruned.failures} arquivo(s)"
                             " na pasta de backup")
-    # notas ficam no status até o próximo backup sem nota
-    note = _short("; ".join(result.notes)) if result.notes else None
-    result.state_saved = _save(conn, "last_backup_at", lambda c: _mark_done(
-        c, done_at, today, guid, note, force=status == "ok"))
-    return result
+
+
+def _note(result: BackupResult) -> str | None:
+    """Notas desta execução, numa linha (ficam no status até um backup novo sem nota)."""
+    return _short("; ".join(result.notes)) if result.notes else None
 
 
 # ---------------------------------------------------------------- retenção
 
-def prune(dest_dir: Path, today: date, now_ts: float | None = None) -> PruneResult:
+def prune(dest_dir: Path, today: date, now_ts: float | None = None, *,
+          only_tmp: bool = False) -> PruneResult:
     """Retenção: os 7 backups mais recentes + o último de cada uma das 4 semanas ISO anteriores
     (o de domingo, quando existe). Só olha arquivos `fin-AAAA-MM-DD.db` com data válida e não
-    futura, e apaga temporários `.fin-*.tmp` com mais de 1 dia; o resto da pasta (inclusive
-    `.bad`) não é tocado."""
+    futura. Também apaga temporários `.fin-*.tmp` com mais de 1 dia e `.bad` além dos 3 mais
+    novos ou com mais de 30 dias (pelo carimbo no nome); o resto da pasta não é tocado.
+
+    `only_tmp=True` (backup que falhou): só os temporários velhos."""
     now_ts = time.time() if now_ts is None else now_ts
     out = PruneResult()
     try:
@@ -460,6 +492,7 @@ def prune(dest_dir: Path, today: date, now_ts: float | None = None) -> PruneResu
         return out
     dated: dict[date, Path] = {}
     stale_tmp: list[Path] = []
+    bad: list[tuple[datetime, Path]] = []
     for p in entries:
         if _TMP_RE.fullmatch(p.name):
             try:
@@ -467,6 +500,17 @@ def prune(dest_dir: Path, today: date, now_ts: float | None = None) -> PruneResu
                     stale_tmp.append(p)
             except OSError:
                 out.failures += 1
+            continue
+        if only_tmp:
+            continue
+        b = _BAD_RE.fullmatch(p.name)
+        if b is not None:
+            try:
+                stamp = datetime.strptime(b.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if p.is_file():
+                bad.append((stamp, p))
             continue
         m = _NAME_RE.fullmatch(p.name)
         if m is None or not p.is_file():
@@ -483,7 +527,10 @@ def prune(dest_dir: Path, today: date, now_ts: float | None = None) -> PruneResu
     for day in days:  # do mais novo para o mais velho: o primeiro de cada semana é o último dela
         latest_of_week.setdefault(day.isocalendar()[:2], day)
     keep.update([d for d in latest_of_week.values() if d not in keep][:WEEKLY_KEEP])
-    for p in [dated[d] for d in days if d not in keep] + stale_tmp:
+    bad.sort(reverse=True)
+    now = datetime.fromtimestamp(now_ts, timezone.utc)
+    old_bad = [p for i, (stamp, p) in enumerate(bad) if i >= BAD_KEEP or now - stamp > BAD_MAX_AGE]
+    for p in [dated[d] for d in days if d not in keep] + stale_tmp + old_bad:
         try:
             p.unlink()
         except OSError as exc:

@@ -533,8 +533,10 @@ def backup(
                   if diario else None)
         with _open(db_path) as conn:
             lines = ops.describe(conn, _now_utc())
+            state = ops.backup_status(conn, _now_utc())
     if json_out:
-        data: dict[str, Any] = {"destino": str(dest), "estado": lines}
+        # "backup": o mesmo estado de `fin status --json`, que vem vazio quando não há conexão
+        data: dict[str, Any] = {"destino": str(dest), "estado": lines, "backup": state}
         if result is not None:
             data.update(asdict(result), path=str(result.path) if result.path else None)
         return _print_json(data)
@@ -546,13 +548,18 @@ def backup(
     elif result.status == "ja_feito":
         typer.echo(f"O backup de hoje já existe: {result.path}")
     else:
-        aviso = "aviso enfileirado" if result.warned else "já avisado nesta semana"
+        if not result.state_saved:
+            aviso = "o estado não foi gravado no banco e nenhum aviso foi enfileirado; detalhe no log"
+        elif result.warned:
+            aviso = "aviso enfileirado"
+        else:
+            aviso = "já avisado nesta semana"
         typer.echo(f"AVISO o backup de hoje falhou: {result.error} ({aviso}; o sync não é afetado)")
     if result is not None and result.pruned:
         typer.echo(f"Retenção: {len(result.pruned)} arquivo(s) antigo(s) apagado(s).")
     for note in result.notes if result is not None else []:
         typer.echo(f"Nota: {note}")
-    if result is not None and not result.state_saved:
+    if result is not None and result.status != "falhou" and not result.state_saved:
         typer.echo("AVISO o estado do backup não foi gravado no banco (travado); detalhe no log.")
     for line in lines:
         typer.echo(line)
