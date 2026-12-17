@@ -24,13 +24,14 @@ import io
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ofxtools.Parser import OFXTree
 
 from fin.normalize import to_cents
 from fin.reconcile import reconcile
+from fin.sync_accounts import save_account_snapshot
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class Statement:
     balance_cents: int | None
     acct_id: str | None         # número da conta ou cartão escrito no arquivo
     card: bool                  # fatura de cartão (CCSTMTRS)
+    balance_date: str | None = None  # LEDGERBAL/DTASOF (AAAA-MM-DD local), data do saldo
 
 
 def _decode_sgml(raw: bytes) -> bytes:
@@ -110,9 +112,17 @@ def parse_statement(raw: bytes, name: str = "arquivo.ofx") -> Statement:
             bal = to_cents(bal_text.replace(",", "."))
         except Exception:
             bal = None
+    bal_date = None
+    raw_asof = _text(root, ".//LEDGERBAL/DTASOF") if root.find(".//LEDGERBAL/DTASOF") is not None else None
+    if bal is not None and raw_asof:
+        try:  # mesma regra de DTPOSTED: a data local escrita no arquivo, sem converter fuso
+            bal_date = datetime.strptime(raw_asof[:8], "%Y%m%d").date().isoformat()
+        except ValueError:
+            bal_date = None
     card = root.find(".//CCSTMTRS") is not None
     source = root.find(".//CCACCTFROM" if card else ".//BANKACCTFROM")
-    return Statement(out, bal, _text(source, "ACCTID") if source is not None else None, card)
+    return Statement(out, bal, _text(source, "ACCTID") if source is not None else None, card,
+                     bal_date)
 
 
 def _external_ids(account_id: int, txs) -> list[str]:
@@ -190,6 +200,10 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
         else:
             skipped += 1
 
+    # E9.0: saldo do extrato vira foto do dia dele (sem LEDGERBAL com data, sem foto)
+    if statement.balance_cents is not None and statement.balance_date:
+        save_account_snapshot(conn, account_id, statement.balance_date, statement.balance_cents,
+                              datetime.now(timezone.utc).isoformat(timespec="seconds"), "ofx")
     reconcile(conn, account_id)
     duplicates = 0
     if new_ids:

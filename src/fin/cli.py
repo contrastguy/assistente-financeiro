@@ -499,6 +499,53 @@ def saldo(json_out: JsonOpt = False) -> None:
         typer.echo(line)
 
 
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _balance_origin(r: dict) -> str:
+    """Como o número foi obtido, em palavras (o usuário precisa saber se é foto ou estimativa)."""
+    when = br_date(r["as_of"]) if r.get("as_of") else ""
+    return {
+        "foto": f"saldo do dia ({r.get('origin') or 'pluggy'})",
+        "reconstruido": f"calculado: saldo de {when} menos as transações até lá",
+        "anterior": f"último saldo antes da data, de {when}",
+    }.get(r.get("source"), "sem saldo registrado")
+
+
+@app.command("saldo-em")
+def saldo_em(
+    data: Annotated[str, typer.Argument(help="Data AAAA-MM-DD (ex.: 2026-12-31).")],
+    json_out: JsonOpt = False,
+) -> None:
+    """Saldo de cada conta e investimento numa data (ex.: 31/12 para o IR), com a origem."""
+    with _errors():
+        if not _DATE_RE.fullmatch(data):
+            raise ValueError(f"data inválida: {data!r}; use AAAA-MM-DD.")
+        day = date.fromisoformat(data)
+        if day > _today():
+            raise ValueError(f"{br_date(data)} ainda não chegou.")
+        with _open(load_db_path()) as conn:
+            accounts = queries.balances_on(conn, day)
+            invs = queries.investments_on(conn, day)
+    if json_out:
+        return _print_json({"date": data, "accounts": accounts, "investments": invs})
+    typer.echo(f"Saldos em {br_date(data)}")
+    typer.echo("Contas:")
+    if not accounts:
+        typer.echo("  Nenhuma conta.")
+    for r in accounts:
+        value = format_brl(r["balance_cents"]) if r["balance_cents"] is not None else "-"
+        typer.echo(f"  {r['name']:<28} {value:>16}  {_balance_origin(r)}")
+    typer.echo("Investimentos:")
+    if not invs:
+        typer.echo("  Nenhum investimento com saldo registrado até a data.")
+    for r in invs:
+        typer.echo(f"  {r['name']:<28} {format_brl(r['balance_cents']):>16}  {_balance_origin(r)}")
+    if any(r["source"] not in ("foto", None) for r in [*accounts, *invs]):
+        typer.echo("Atenção: só 'saldo do dia' é o número do banco naquela data; confira os"
+                   " outros no extrato antes de declarar.")
+
+
 @app.command()
 def gastos(
     mes: Annotated[str | None, typer.Option("--mes", help="Mês AAAA-MM (padrão: o atual).")] = None,

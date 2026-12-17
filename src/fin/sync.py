@@ -93,7 +93,7 @@ def _skips_text(stats: dict[str, int]) -> str:
 
 
 def _collect(conn: sqlite3.Connection, client, item: dict, today: date, now: str) -> str:
-    ids = sync_accounts(conn, client, item, now)
+    ids = sync_accounts(conn, client, item, now, today)
     accounts = [
         tuple(conn.execute("SELECT id, pluggy_account_id, type FROM accounts WHERE id=?",
                            (i,)).fetchone())

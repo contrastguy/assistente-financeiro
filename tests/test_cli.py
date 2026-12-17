@@ -546,3 +546,55 @@ def test_sync_refuses_while_another_sync_runs(cli_runner, db_path, use_fake):
     with InstanceLock(db_path.parent / "sync.lock"):
         r = cli_runner.invoke(app, ["sync"])
     assert r.exit_code == 3 and "outro sync já está em execução" in r.stderr
+
+
+def _snapshot(path, account_id, day, cents, source="pluggy"):
+    conn = connect(path)
+    conn.execute(
+        "insert into account_snapshots(account_id, date, balance_cents, captured_at, source)"
+        " values (?, ?, ?, 'x', ?)", (account_id, day, cents, source))
+    conn.commit()
+    conn.close()
+
+
+def _data(path):
+    """Linhas das tabelas que o saldo-em lê (o arquivo em si muda: `_open` roda migrate)."""
+    conn = connect(path)
+    try:
+        return {t: [tuple(r) for r in conn.execute(f"select * from {t} order by rowid")]
+                for t in ("accounts", "transactions", "account_snapshots", "investment_snapshots")}
+    finally:
+        conn.close()
+
+
+def test_cli_saldo_em_json_reconstructs_and_is_read_only(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)],
+          txs=[("2026-11-05", "mercado", -2500)])
+    _snapshot(db_path, 1, "2026-11-06", 100000)
+    before = _data(db_path)
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-04", "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert out["date"] == "2026-11-04" and out["investments"] == []
+    [acc] = out["accounts"]
+    assert (acc["name"], acc["balance_cents"], acc["source"], acc["as_of"]) == (
+        "Corrente", 102500, "reconstruido", "2026-11-06")
+    assert _data(db_path) == before
+
+
+def test_cli_saldo_em_text_warns_when_not_snapshot(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)])
+    _snapshot(db_path, 1, "2026-11-01", 4200, source="ofx")
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-03"])
+    assert res.exit_code == 0, res.output
+    assert "Saldos em 03/11/2026" in res.stdout
+    assert "R$ 42,00" in res.stdout and "01/11/2026" in res.stdout
+    assert "Atenção:" in res.stdout
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-01"])
+    assert "saldo do dia (ofx)" in res.stdout and "Atenção:" not in res.stdout
+
+
+@pytest.mark.parametrize("arg,msg", [("31/12/2026", "AAAA-MM-DD"), ("2026-11-08", "ainda não chegou")])
+def test_cli_saldo_em_rejects_bad_or_future_date(cli_runner, db_path, arg, msg):
+    res = cli_runner.invoke(app, ["saldo-em", arg])
+    assert res.exit_code == 1 and msg in res.stderr and "Traceback" not in res.output

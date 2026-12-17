@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 
 from fin.health import Health
 from fin.normalize import fold, local_date, number_tail, to_cents
@@ -54,7 +55,25 @@ def resolve_key_clash(conn: sqlite3.Connection, table: str, key_col: str, key: s
     return candidate
 
 
-def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> list[int]:
+def save_account_snapshot(conn: sqlite3.Connection, account_id: int, day: str,
+                          balance_cents: int, captured_at: str, source: str) -> None:
+    """Foto do saldo da conta no dia (`account_snapshots`, E9.0). Na mesma data, a coleta mais
+    recente vence (fica mais perto do fim do dia); OFX nunca substitui uma foto da Pluggy."""
+    conn.execute(
+        """INSERT INTO account_snapshots(account_id, date, balance_cents, captured_at, source)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(account_id, date) DO UPDATE SET balance_cents=excluded.balance_cents,
+               captured_at=excluded.captured_at, source=excluded.source
+           WHERE excluded.source = 'pluggy' OR account_snapshots.source = 'ofx'""",
+        (account_id, day, balance_cents, captured_at, source),
+    )
+
+
+def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str,
+                  today: date | None = None) -> list[int]:
+    """Grava as contas do item e a foto do saldo do dia (`today`; padrão: data local de `now`).
+    Conta sem saldo informado (NULL) não ganha foto."""
+    day = (today or date.fromisoformat(local_date(now))).isoformat()
     connector_id = item["connector"]["id"]
     ids: list[int] = []
     accounts = client.list_accounts(item["id"])
@@ -70,6 +89,7 @@ def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> lis
             (acc["id"], key),
         )
         credit = acc.get("creditData") or {}
+        balance = to_cents(acc.get("balance"))
         row = conn.execute(
             """INSERT INTO accounts(account_key, pluggy_account_id, item_id, type, subtype, name,
                    number_tail, balance_cents, credit_limit_cents, available_limit_cents, updated_at)
@@ -83,9 +103,11 @@ def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str) -> lis
                    updated_at=excluded.updated_at
                RETURNING id""",
             (key, acc["id"], item["id"], acc["type"], acc["subtype"], acc.get("name") or "",
-             tail, to_cents(acc.get("balance")), to_cents(credit.get("creditLimit")),
+             tail, balance, to_cents(credit.get("creditLimit")),
              to_cents(credit.get("availableCreditLimit")), now),
         ).fetchone()
+        if balance is not None:
+            save_account_snapshot(conn, row[0], day, balance, now, "pluggy")
         ids.append(row[0])
     return ids
 

@@ -5,6 +5,7 @@ Conexoes devem vir de fin.db.connect (registra `fold`, usada pela view v_transac
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from fin.normalize import fold
@@ -90,6 +91,81 @@ def balances(conn: sqlite3.Connection) -> list[dict]:
         SELECT a.id, a.name, a.type, a.subtype, a.balance_cents,
                a.available_limit_cents, a.credit_limit_cents
           FROM accounts a WHERE {_VISIBLE} ORDER BY a.type, a.name, a.id""")
+
+
+# --- saldo numa data (E9.0, para o IR) -----------------------------------------------------
+
+@dataclass(frozen=True)
+class BalanceOn:
+    cents: int
+    source: str   # 'foto' (do próprio dia) | 'reconstruido' | 'anterior'
+    as_of: str    # data da foto usada (AAAA-MM-DD)
+    origin: str   # de onde veio a foto: 'pluggy' | 'ofx'
+
+
+# Só conta corrente e poupança: nelas o saldo anda junto com as transações. Cartão não.
+_RECONSTRUCTABLE = ("CHECKING_ACCOUNT", "SAVINGS_ACCOUNT")
+
+
+def balance_on(conn: sqlite3.Connection, account_id: int, day: date | str) -> BalanceOn | None:
+    """Saldo da conta no fim do dia `day`:
+    1. foto do próprio dia -> 'foto';
+    2. senão (corrente/poupança), a próxima foto menos as transações entre as duas datas
+       (depois de `day` até o dia da foto, inclusive; só POSTED e sem duplicata) -> 'reconstruido';
+    3. senão, a última foto antes -> 'anterior' (com a data dela em `as_of`);
+    4. sem foto nenhuma que sirva -> None."""
+    d = day.isoformat() if isinstance(day, date) else date.fromisoformat(day).isoformat()
+    snap = ("SELECT date, balance_cents, source FROM account_snapshots"
+            " WHERE account_id = ? AND date {} ? ORDER BY date {} LIMIT 1")
+    row = conn.execute(snap.format("=", "ASC"), (account_id, d)).fetchone()
+    if row is not None:
+        return BalanceOn(row[1], "foto", row[0], row[2])
+    acc = conn.execute("SELECT subtype FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    if acc is not None and acc[0] in _RECONSTRUCTABLE:
+        nxt = conn.execute(snap.format(">", "ASC"), (account_id, d)).fetchone()
+        if nxt is not None:
+            moved = conn.execute(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions"
+                " WHERE account_id = ? AND duplicate_of IS NULL AND status = 'POSTED'"
+                "   AND date > ? AND date <= ?", (account_id, d, nxt[0])).fetchone()[0]
+            return BalanceOn(nxt[1] - moved, "reconstruido", nxt[0], nxt[2])
+    prev = conn.execute(snap.format("<", "DESC"), (account_id, d)).fetchone()
+    if prev is not None:
+        return BalanceOn(prev[1], "anterior", prev[0], prev[2])
+    return None
+
+
+def balances_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """Saldo de cada conta em `day` (visíveis hoje ou com alguma foto), com a origem."""
+    rows = conn.execute(
+        f"SELECT a.id, a.name, a.type, a.subtype FROM accounts a WHERE {_VISIBLE}"
+        " OR EXISTS (SELECT 1 FROM account_snapshots s WHERE s.account_id = a.id)"
+        " ORDER BY a.type, a.name, a.id").fetchall()
+    out = []
+    for r in rows:
+        b = balance_on(conn, r["id"], day)
+        out.append({"id": r["id"], "name": r["name"], "type": r["type"], "subtype": r["subtype"],
+                    "balance_cents": b.cents if b else None, "source": b.source if b else None,
+                    "as_of": b.as_of if b else None, "origin": b.origin if b else None})
+    return out
+
+
+def investments_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """Investimentos em `day`: a última foto de cada um até a data ('foto' se for do próprio
+    dia, senão 'anterior'). Como em `investments_summary`, só entra o investimento cuja última
+    foto é a mesma da última coleta do item até a data: o que foi resgatado antes some."""
+    d = day.isoformat()
+    rows = conn.execute("""
+        SELECT v.id, v.name, v.type, v.subtype, s.date AS as_of, s.balance_cents
+          FROM investments v
+          JOIN investment_snapshots s ON s.investment_id = v.id
+         WHERE s.date = (SELECT MAX(s2.date) FROM investment_snapshots s2
+                          WHERE s2.investment_id = v.id AND s2.date <= :d)
+           AND s.date = (SELECT MAX(s3.date) FROM investment_snapshots s3
+                           JOIN investments w ON w.id = s3.investment_id
+                          WHERE w.item_id = v.item_id AND s3.date <= :d)
+         ORDER BY v.type, v.name, v.id""", {"d": d}).fetchall()
+    return [dict(r) | {"source": "foto" if r["as_of"] == d else "anterior"} for r in rows]
 
 
 def spending(conn: sqlite3.Connection, month: str) -> list[dict]:

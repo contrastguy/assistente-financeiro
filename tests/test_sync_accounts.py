@@ -1,3 +1,5 @@
+from datetime import date
+
 from fin.health import Health
 from fin.sync_accounts import sync_accounts, sync_bills, upsert_item
 
@@ -179,3 +181,31 @@ def test_null_balance_and_bill_total_stored_as_null(conn, fake_client):
     fake_client.bills = [{**fake_client.bills[0], "totalAmount": None}]
     sync_bills(conn, fake_client, ids[1], fake_client.accounts[1]["id"])
     assert conn.execute("select total_cents from bills").fetchone()[0] is None
+
+
+def _snapshots(conn):
+    return [tuple(r) for r in conn.execute(
+        "select account_id, date, balance_cents, captured_at, source from account_snapshots"
+        " order by account_id")]
+
+
+def test_e1_snapshot_per_account_with_balance(conn, fake_client):
+    """E1: 3 contas, 1 sem saldo -> 2 fotos; 2a coleta no mesmo dia atualiza, não duplica."""
+    fake_client.accounts = [*fake_client.accounts, {
+        **fake_client.accounts[0], "id": "acc-sem-saldo", "number": "9999", "balance": None}]
+    ids = _sync(conn, fake_client)
+    assert len(ids) == 3
+    assert _snapshots(conn) == [(ids[0], "2026-11-07", 120950, NOW, "pluggy"),
+                                (ids[1], "2026-11-07", 120950, NOW, "pluggy")]
+    fake_client.accounts[0]["balance"] = 50.25
+    later = "2026-11-07T18:00:00"
+    upsert_item(conn, fake_client.item, OK, later)
+    sync_accounts(conn, fake_client, fake_client.item, later)
+    assert _snapshots(conn) == [(ids[0], "2026-11-07", 5025, later, "pluggy"),
+                                (ids[1], "2026-11-07", 120950, later, "pluggy")]
+
+
+def test_snapshot_uses_given_local_day(conn, fake_client):
+    upsert_item(conn, fake_client.item, OK, NOW)
+    sync_accounts(conn, fake_client, fake_client.item, NOW, date(2026, 11, 8))
+    assert {r[1] for r in _snapshots(conn)} == {"2026-11-08"}

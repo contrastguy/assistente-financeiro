@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from fin.ofx_import import ImportReport, import_ofx
+from fin.ofx_import import ImportReport, import_ofx, parse_statement, preview
 
 OFX = Path(__file__).parent / "fixtures" / "ofx"
 BRADESCO = OFX / "bradesco_v1_latin1.ofx"
@@ -174,3 +174,50 @@ def test_new_account_without_ledger_balance_is_null(conn, tmp_path):
     f.write_bytes((raw[:start] + raw[end:]).encode("utf-8"))
     import_ofx(conn, f, new_account_name="S")
     assert conn.execute("SELECT balance_cents FROM accounts").fetchone()[0] is None  # não 0
+
+
+def _ofx_snaps(conn):
+    return [tuple(r) for r in conn.execute(
+        "SELECT date, balance_cents, source FROM account_snapshots ORDER BY account_id, date")]
+
+
+def test_ledger_balance_writes_ofx_snapshot_on_dtasof(conn):
+    import_ofx(conn, BRADESCO, new_account_name="Bradesco manual")
+    assert _ofx_snaps(conn) == [("2026-11-05", 144176, "ofx")]
+    import_ofx(conn, BRADESCO, new_account_name="Bradesco manual")  # reimportar não duplica
+    assert _ofx_snaps(conn) == [("2026-11-05", 144176, "ofx")]
+
+
+def test_ofx_snapshot_does_not_overwrite_pluggy(conn):
+    import_ofx(conn, INTER, new_account_name="Inter manual")
+    acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    conn.execute("UPDATE account_snapshots SET balance_cents = 1, source = 'pluggy'")
+    import_ofx(conn, INTER, account_id=acc)
+    assert _ofx_snaps(conn) == [("2026-11-05", 1, "pluggy")]
+
+
+def test_ledger_balance_without_dtasof_writes_no_snapshot(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    f = tmp_path / "semdata.ofx"
+    f.write_bytes(raw.replace("<DTASOF>20261105</DTASOF>", "").encode("utf-8"))
+    import_ofx(conn, f, new_account_name="S")
+    assert conn.execute("SELECT balance_cents FROM accounts").fetchone()[0] == 10050
+    assert _ofx_snaps(conn) == []
+
+
+def test_without_ledger_balance_no_snapshot(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    start = raw.index("<LEDGERBAL>")
+    end = raw.index("</LEDGERBAL>") + len("</LEDGERBAL>")
+    f = tmp_path / "semsaldo.ofx"
+    f.write_bytes((raw[:start] + raw[end:]).encode("utf-8"))
+    import_ofx(conn, f, new_account_name="S")
+    assert _ofx_snaps(conn) == []
+
+
+def test_preview_writes_no_snapshot(conn):
+    import_ofx(conn, INTER, new_account_name="Inter manual")
+    conn.execute("DELETE FROM account_snapshots")
+    acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    preview(conn, parse_statement(INTER.read_bytes(), INTER.name), acc)
+    assert _ofx_snaps(conn) == []
