@@ -513,7 +513,14 @@ def _balance_label(r: dict) -> str:
             kind = "extrato OFX do fim do dia" if r.get("origin") == "ofx" else "captura do fim do dia"
         else:
             kind = "extrato OFX do dia" if r.get("origin") == "ofx" else "captura parcial do dia"
+        if r.get("diverges"):
+            return kind + hour + ": DIVERGENTE da foto seguinte, faixa que cobre as duas"
         return kind + hour + (": faixa de fim de dia" if r.get("range_cents") else "")
+    if src == "conferido":
+        base = "extrato OFX" if r.get("origin") == "ofx" else "captura"
+        hour = f" das {when[11:]}" if when else " sem hora"
+        return (f"RECONSTRUÍDO/CONFERIDO: {base}{hour} estreitada pela foto de"
+                f" {br_date(r['checked_with'])} (depende das transações importadas)")
     if src == "reconstruido":
         return "ESTIMATIVA"
     if src == "anterior":
@@ -540,7 +547,8 @@ _SALDO_EM_NOTES = (
 def _echo_balance_rows(rows: list[dict]) -> None:
     for r in rows:
         typer.echo(f"  {r['name']:<28} {_balance_value(r):>16}  {_balance_label(r)}")
-        if r.get("range_cents") and r.get("snapshot_cents") is not None:
+        if r.get("snapshot_cents") is not None and (
+                r.get("range_cents") or r.get("balance_cents") != r["snapshot_cents"]):
             when = r.get("captured_at_local")
             typer.echo(f"      valor lido {'às ' + when[11:] if when else '(hora não informada)'}:"
                        f" {format_brl(r['snapshot_cents'])} (não é o saldo de fim de dia)")

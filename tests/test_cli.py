@@ -646,6 +646,33 @@ def test_cli_saldo_em_weight_zero_is_not_mine(cli_runner, db_path):
     assert "conta marcada como não minha (peso 0%): sua parte R$ 0,00 (confirme)" in res.stdout
     assert "peso de gastos" not in res.stdout
 
+
+def test_cli_saldo_em_checked_and_divergent(cli_runner, db_path):
+    """Foto D+1 que estreita a faixa: rótulo próprio e o valor lido à parte. Faixas que não se
+    cruzam: sem valor único, faixa que cobre as duas, marcada como divergente."""
+    _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)],
+          txs=[("2026-11-06", "salario", 5000)])
+    _snapshot(db_path, 1, "2026-11-06", 100000)                   # 15:00
+    _snapshot(db_path, 1, "2026-11-07", 105000)
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-06"])
+    assert res.exit_code == 0, res.output
+    assert "R$ 1.050,00" in res.stdout and "entre R$" not in res.stdout
+    assert ("RECONSTRUÍDO/CONFERIDO: captura das 15:00 estreitada pela foto de 07/11/2026"
+            " (depende das transações importadas)") in res.stdout
+    assert "valor lido às 15:00: R$ 1.000,00" in res.stdout
+    acc = json.loads(cli_runner.invoke(app, ["saldo-em", "2026-11-06", "--json"]).stdout)["accounts"][0]
+    assert (acc["balance_cents"], acc["source"], acc["checked_with"], acc["snapshot_cents"],
+            acc["diverges"]) == (105000, "conferido", "2026-11-07", 100000, False)
+    conn = connect(db_path)
+    conn.execute("update account_snapshots set balance_cents = 300000 where date = '2026-11-07'")
+    conn.commit()
+    conn.close()
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-06"])
+    assert "entre R$ 1.000,00 e R$ 3.000,00" in res.stdout
+    assert "DIVERGENTE da foto seguinte" in res.stdout and "- DIVERGÊNCIA" in res.stdout
+    assert "valor lido às 15:00: R$ 1.000,00" in res.stdout
+
+
 @pytest.mark.parametrize("arg,msg", [("31/12/2026", "AAAA-MM-DD"), ("2026-11-08", "ainda não chegou")])
 def test_cli_saldo_em_rejects_bad_or_future_date(cli_runner, db_path, arg, msg):
     res = cli_runner.invoke(app, ["saldo-em", arg])

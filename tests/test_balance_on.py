@@ -168,24 +168,47 @@ def test_partial_capture_range_checked_with_next_day_snapshot(conn):
     add_tx(conn, acc, "2026-12-31", "salario", 5000)
     add_tx(conn, acc, "2026-12-31", "padaria", -400)
     _snap(conn, acc, "2027-01-01", 104600, captured_at="2027-01-01T13:00:00+00:00")
-    b = balance_on(conn, acc, "2026-12-31")   # 01/01 sem movimentos: fecha num ponto
-    assert (b.cents, b.range_cents, b.snapshot_cents) == (104600, None, 100000)
-    assert any("conferido com a foto de 01/01/2027" in w for w in b.warnings)
+    b = balance_on(conn, acc, "2026-12-31")   # 01/01 sem movimentos: estreita até um ponto
+    # o ponto não é o valor lido: origem própria, e o lido segue à parte
+    assert (b.cents, b.source, b.checked_with, b.range_cents, b.snapshot_cents, b.diverges) == (
+        104600, "conferido", "2027-01-01", None, 100000, False)
+    note = next(w for w in b.warnings if w.startswith("RECONSTRUÍDO/CONFERIDO"))
+    assert "foto de 01/01/2027" in note and "estreitada" in note
+    assert "estiverem completas" in note     # depende das transações importadas
     add_tx(conn, acc, "2027-01-01", "pix recebido", 1000)   # agora 01/01 também tem movimento
     _snap(conn, acc, "2027-01-01", 105600, captured_at="2027-01-01T14:00:00+00:00")
     b = balance_on(conn, acc, "2026-12-31")
-    assert (b.cents, b.range_cents) == (None, (104600, 105000))   # [99600,105000] ∩ [104600,105600]
-    assert any("estreitada" in w for w in b.warnings)
+    assert (b.cents, b.source, b.range_cents) == (None, "conferido", (104600, 105000))
+    assert any("estreitada" in w and "estiverem completas" in w for w in b.warnings)
 
 
-def test_partial_capture_that_does_not_match_next_snapshot_keeps_own_range(conn):
+def test_next_snapshot_that_only_confirms_keeps_snapshot_source(conn):
+    """Faixa do dia inteira dentro da da foto seguinte: nada estreitado, fica 'foto', mas o aviso
+    diz que a conferência depende das transações importadas."""
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
+    _snap(conn, acc, "2027-01-01", 100000, captured_at="2027-01-01T13:00:00+00:00")
+    b = balance_on(conn, acc, "2026-12-31")
+    assert (b.cents, b.source, b.checked_with, b.range_cents) == (100000, "foto", None, None)
+    assert any("conferido com a foto de 01/01/2027" in w and "fecha" in w
+               and "estiverem completas" in w for w in b.warnings)
+
+
+def test_partial_capture_that_does_not_match_next_snapshot_is_divergent_envelope(conn):
     acc = _setup(conn)
     _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
     add_tx(conn, acc, "2026-12-31", "padaria", -400)
     _snap(conn, acc, "2027-01-01", 200000, captured_at="2027-01-01T13:00:00+00:00")
     b = balance_on(conn, acc, "2026-12-31")
-    assert (b.cents, b.range_cents) == (None, (99600, 100000))
-    assert any("não fecha" in w for w in b.warnings)
+    # [99600, 100000] e [200000, 200000] não se cruzam: sem valor, faixa que cobre as duas
+    assert (b.cents, b.source, b.range_cents, b.diverges, b.snapshot_cents) == (
+        None, "foto", (99600, 200000), True, 100000)
+    note = next(w for w in b.warnings if w.startswith("DIVERGÊNCIA"))
+    assert "não se cruzam" in note and "R$ 2.000,00" in note and "confira no extrato" in note
+    # mesmo com o dia sem movimentos (faixa do dia = ponto), divergir nunca devolve ponto
+    conn.execute("DELETE FROM transactions")
+    b = balance_on(conn, acc, "2026-12-31")
+    assert (b.cents, b.range_cents, b.diverges) == (None, (100000, 200000), True)
 
 
 def test_capture_at_end_of_day_is_a_point_and_unknown_hour_is_a_range(conn):

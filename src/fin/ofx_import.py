@@ -31,7 +31,7 @@ from ofxtools.Parser import OFXTree
 
 from fin.normalize import LOCAL_TZ, to_cents
 from fin.reconcile import reconcile
-from fin.sync_accounts import describe_capture, save_account_snapshot
+from fin.sync_accounts import capture_instant, describe_capture, save_account_snapshot
 
 
 @dataclass(frozen=True)
@@ -203,6 +203,7 @@ def import_ofx(
     path: Path,
     account_id: int | None = None,
     new_account_name: str | None = None,
+    at: datetime | None = None,
 ) -> ImportReport:
     if (account_id is None) == (new_account_name is None):
         raise ValueError("Informe exatamente um: account_id ou new_account_name.")
@@ -221,21 +222,23 @@ def import_ofx(
                 " VALUES (?,?,?,?,?,?,?)",
                 (key, "BANK", "CHECKING_ACCOUNT", new_account_name, "", statement.balance_cents, now),
             ).lastrowid
-    return import_statement(conn, statement, account_id)
+    return import_statement(conn, statement, account_id, at)
 
 
-def preview(conn: sqlite3.Connection, statement: Statement, account_id: int) -> ImportReport:
+def preview(conn: sqlite3.Connection, statement: Statement, account_id: int,
+            at: datetime | None = None) -> ImportReport:
     """O que a importação faria, sem gravar nada."""
     conn.execute("SAVEPOINT ofx_preview")
     try:
-        return import_statement(conn, statement, account_id)
+        return import_statement(conn, statement, account_id, at)
     finally:
         conn.execute("ROLLBACK TO ofx_preview")
         conn.execute("RELEASE ofx_preview")
 
 
 def import_statement(conn: sqlite3.Connection, statement: Statement,
-                     account_id: int) -> ImportReport:
+                     account_id: int, at: datetime | None = None) -> ImportReport:
+    """`at`: instante da importação (padrão: agora); o DTASOF não pode passar dele."""
     if conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
         raise ValueError(f"Conta {account_id} não encontrada.")
     txs = statement.txs
@@ -254,7 +257,7 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
         else:
             skipped += 1
 
-    balance, balance_note = _save_balance(conn, statement, account_id)
+    balance, balance_note = _save_balance(conn, statement, account_id, at)
     reconcile(conn, account_id)
     duplicates = 0
     if new_ids:
@@ -266,11 +269,14 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
     return ImportReport(inserted, skipped, duplicates, balance, balance_note)
 
 
-def _save_balance(conn: sqlite3.Connection, statement: Statement,
-                  account_id: int) -> tuple[str, str | None]:
+def _save_balance(conn: sqlite3.Connection, statement: Statement, account_id: int,
+                  at: datetime | None = None) -> tuple[str, str | None]:
     """E9.0: saldo do extrato vira foto do dia dele. Fatura de cartão (CCSTMTRS) não vira foto: o
     sinal do LEDGERBAL de cartão varia por banco e o valor é dívida, não saldo de conta.
-    captured_at = instante do DTASOF (ou só a data, se sem hora). Todo caso sai explicado."""
+    captured_at = instante do DTASOF (ou só a data, se sem hora). Todo caso sai explicado.
+    DTASOF depois do instante da importação (`at`) não é confiável: data futura é recusada;
+    hora futura no dia vira "hora não informada", então não vale como fim de dia nem vence uma
+    captura Pluggy com hora."""
     if statement.card:
         if statement.balance_cents is None and statement.balance_warning is None:
             return "sem_saldo", None
@@ -280,16 +286,34 @@ def _save_balance(conn: sqlite3.Connection, statement: Statement,
         return "ignorado", f"{statement.balance_warning}: o saldo do arquivo não virou foto"
     if statement.balance_cents is None:
         return "sem_saldo", "o extrato não traz saldo (LEDGERBAL): nenhuma foto de saldo gravada"
-    captured = statement.balance_at or statement.balance_date
-    write = save_account_snapshot(conn, account_id, statement.balance_date,
-                                  statement.balance_cents, captured, "ofx")
+    at = at or datetime.now(timezone.utc)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=LOCAL_TZ)
     day = statement.balance_date
-    mine = f"saldo de {day[8:10]}/{day[5:7]}/{day[:4]} ({describe_capture('ofx', captured)})"
+    today = at.astimezone(LOCAL_TZ).date().isoformat()
+    if day > today:
+        return "ignorado", (f"a data do saldo no arquivo (DTASOF {_br(day)}) é posterior à"
+                            f" importação ({_br(today)}): o saldo do arquivo não virou foto")
+    captured = statement.balance_at or day
+    future = ""
+    instant = capture_instant(captured)
+    if instant is not None and instant > at:
+        captured = day
+        local = instant.astimezone(LOCAL_TZ)
+        future = (f"; a hora do saldo no arquivo (DTASOF {local:%H:%M} de {_br(day)}) é"
+                  " posterior à importação: tratada como hora não informada")
+    write = save_account_snapshot(conn, account_id, day, statement.balance_cents, captured, "ofx")
+    mine = f"saldo de {_br(day)} ({describe_capture('ofx', captured)})"
     if write.outcome == "gravado":
-        return "gravado", f"{mine} gravado como foto do dia"
+        return "gravado", f"{mine} gravado como foto do dia{future}"
     if write.outcome == "igual":
-        return "igual", f"{mine} já estava gravado"
+        return "igual", f"{mine} já estava gravado{future}"
     old = describe_capture(write.previous[2], write.previous[1])
     if write.outcome == "substituido":
-        return "substituido", f"{mine} substituiu a foto anterior ({old}): {write.reason}"
-    return "ignorado", f"{mine} não foi gravado; ficou a foto que já existia ({old}): {write.reason}"
+        return "substituido", f"{mine} substituiu a foto anterior ({old}): {write.reason}{future}"
+    return "ignorado", (f"{mine} não foi gravado; ficou a foto que já existia ({old}):"
+                        f" {write.reason}{future}")
+
+
+def _br(iso_day: str) -> str:
+    return f"{iso_day[8:10]}/{iso_day[5:7]}/{iso_day[:4]}"

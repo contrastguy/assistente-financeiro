@@ -205,6 +205,27 @@ def test_e1_snapshot_per_account_with_balance(conn, fake_client):
                                 (ids[1], "2026-11-07", 120950, later, "pluggy")]
 
 
+def test_ignored_pluggy_snapshot_is_counted_and_logged(conn, fake_client, caplog):
+    """Foto da Pluggy que não grava (o dia já tem foto lida mais tarde) não some em silêncio: vai
+    para a mensagem do sync e para o log, só com o id da conta (sem valores)."""
+    from fin.sync import _skips_text
+
+    ids = _sync(conn, fake_client)
+    ofx = "2026-11-08T02:00:00+00:00"                  # extrato das 23:00 de 07/11
+    conn.execute("update account_snapshots set balance_cents = 777, source = 'ofx', captured_at = ?"
+                 " where account_id = ?", (ofx, ids[0]))
+    later = "2026-11-07T18:00:00"
+    stats: dict[str, int] = {}
+    with caplog.at_level("WARNING", logger="fin.sync_accounts"):
+        sync_accounts(conn, fake_client, fake_client.item, later, stats=stats)
+    assert stats == {"fotos_saldo_ignoradas": 1}
+    assert _snapshots(conn) == [(ids[0], "2026-11-07", 777, ofx, "ofx"),
+                                (ids[1], "2026-11-07", 120950, later, "pluggy")]
+    assert f"conta {ids[0]}: foto de saldo de 2026-11-07 ignorada" in caplog.text
+    assert "120950" not in caplog.text and "1209" not in caplog.text
+    assert "1 foto de saldo ignorada (o dia já tinha uma foto lida mais tarde" in _skips_text(stats)
+
+
 def test_snapshot_uses_given_local_day(conn, fake_client):
     upsert_item(conn, fake_client.item, OK, NOW)
     sync_accounts(conn, fake_client, fake_client.item, NOW, date(2026, 11, 8))

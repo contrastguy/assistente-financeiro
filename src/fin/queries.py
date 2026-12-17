@@ -8,6 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from fin.fmt import format_brl
 from fin.normalize import LOCAL_TZ, fold
 from fin.sync_accounts import describe_capture
 
@@ -105,14 +106,18 @@ STALE_DAYS = 7  # padrão de `fin saldo-em --max-dias`: foto mais distante que i
 @dataclass(frozen=True)
 class BalanceOn:
     cents: int | None        # None = sem valor confiável (ver range_cents e warnings)
-    source: str              # 'foto' (do próprio dia) | 'reconstruido' | 'anterior'
+    source: str              # 'foto' (do próprio dia) | 'conferido' | 'reconstruido' | 'anterior'
     as_of: str               # data da foto usada (AAAA-MM-DD)
     origin: str              # de onde veio a foto: 'pluggy' | 'ofx'
     captured_at: str         # como gravado: UTC ISO; só a data (AAAA-MM-DD) = hora desconhecida
     stale_days: int          # dias entre a data pedida e a da foto usada
     range_cents: tuple[int, int] | None = None  # (mín, máx) quando só dá para dar uma faixa
     warnings: tuple[str, ...] = ()
-    snapshot_cents: int | None = None  # 'foto': o valor lido na captura, como veio
+    snapshot_cents: int | None = None  # 'foto'/'conferido': o valor lido na captura, como veio
+    # 'conferido': a faixa do dia foi estreitada pela foto desta data (AAAA-MM-DD) menos as
+    # transações importadas entre as duas; só vale se essas transações estiverem completas
+    checked_with: str | None = None
+    diverges: bool = False   # a faixa do dia e a da foto seguinte não se cruzam (sem valor único)
 
 
 # Só conta corrente e poupança: nelas o saldo anda junto com as transações. Cartão não.
@@ -225,8 +230,13 @@ def _same_day(conn: sqlite3.Connection, account_id: int, d_day: date, row, nxt,
       entrado depois da leitura: o fim do dia fica em [lido + saídas, lido + entradas]. Sem
       movimentos no dia, a faixa é um ponto (o valor lido), e o aviso diz o que ainda pode faltar;
     - `nxt` (foto seguinte, até `max_stale_days`, só corrente/poupança) dá uma segunda faixa,
-      de trás para frente; a intersecção estreita a faixa (conferência). Se as duas não se
-      cruzam, falta transação ou há lançamento fora de ordem: avisa e fica a faixa do dia."""
+      de trás para frente. Ela depende de as transações importadas entre as datas estarem
+      completas, e todo aviso de conferência diz isso:
+      - contém a faixa do dia: fica a faixa do dia ('foto'), conferida;
+      - estreita a faixa do dia: origem 'conferido' (`checked_with` = data da foto usada); o
+        número não é o lido, e o lido segue em `snapshot_cents`;
+      - não se cruzam (falta transação, lançamento fora de ordem): `diverges`, sem valor único,
+        e a faixa que cobre as duas, com aviso de divergência."""
     d = d_day.isoformat()
     read, origin, captured = row[1], row[2], row[3]
     notes = [_capture_note(origin, d, captured)]
@@ -247,27 +257,40 @@ def _same_day(conn: sqlite3.Connection, account_id: int, d_day: date, row, nxt,
     pending = _pending(conn, account_id, (d_day - timedelta(days=1)).isoformat(), d)
     if pending:
         notes.append(f"{pending} transação(ões) pendente(s) em {_br(d)} ficou(aram) fora da conta")
+    source, checked, diverges = "foto", None, False
     if nxt is not None and (date.fromisoformat(nxt[0]) - d_day).days <= max_stale_days:
         blo, bhi, npos, nneg = _back_range(conn, account_id, d, nxt)
         ilo, ihi = max(lo, blo), min(hi, bhi)
-        if ilo <= ihi:
-            notes.append(f"conferido com a foto de {_br(nxt[0])}"
-                         f" ({describe_capture(nxt[2], nxt[3])}) menos as transações importadas"
-                         " entre as datas" + ("; a faixa foi estreitada por ela"
-                                              if (ilo, ihi) != (lo, hi) else ": fecha"))
-            lo, hi = ilo, ihi
+        ref = (f"foto de {_br(nxt[0])} ({describe_capture(nxt[2], nxt[3])}) menos as"
+               " transações importadas entre as datas")
+        caveat = ("só vale se as transações importadas entre as datas estiverem completas;"
+                  " uma que falte muda o resultado")
+        if ilo > ihi:
+            diverges = True
+            notes.append(f"DIVERGÊNCIA: a faixa do próprio dia ({_span(lo, hi)}) e a calculada"
+                         f" pela {ref} ({_span(blo, bhi)}) não se cruzam (falta transação, há"
+                         " lançamento fora de ordem ou uma das fotos está errada): sem valor"
+                         " único, mostrada a faixa que cobre as duas; confira no extrato")
+            lo, hi = min(lo, blo), max(hi, bhi)
+        elif (ilo, ihi) == (lo, hi):
+            notes.append(f"conferido com a {ref}: fecha com a faixa do dia; {caveat}")
         else:
-            notes.append(f"a foto de {_br(nxt[0])} não fecha com esta pelas transações importadas"
-                         " (falta transação ou há lançamento fora de ordem): ficou a faixa do"
-                         " próprio dia; confira no extrato")
+            source, checked = "conferido", nxt[0]
+            notes.append(f"RECONSTRUÍDO/CONFERIDO: a faixa do dia ({_span(lo, hi)}) foi"
+                         f" estreitada pela {ref}; o resultado não é um valor lido e {caveat}")
+            lo, hi = ilo, ihi
     else:
         notes.append(f"sem foto seguinte (até {max_stale_days} dias) para conferir: movimento não"
                      f" importado depois de {reading} mudaria o saldo de fim de dia")
     if lo == hi:
-        return BalanceOn(lo, "foto", d, origin, captured, 0, warnings=tuple(notes),
-                         snapshot_cents=read)
-    return BalanceOn(None, "foto", d, origin, captured, 0, (lo, hi), tuple(notes),
-                     snapshot_cents=read)
+        return BalanceOn(lo, source, d, origin, captured, 0, warnings=tuple(notes),
+                         snapshot_cents=read, checked_with=checked)
+    return BalanceOn(None, source, d, origin, captured, 0, (lo, hi), tuple(notes),
+                     snapshot_cents=read, checked_with=checked, diverges=diverges)
+
+
+def _span(lo: int, hi: int) -> str:
+    return format_brl(lo) if lo == hi else f"{format_brl(lo)} a {format_brl(hi)}"
 
 
 def _reconstruct(conn: sqlite3.Connection, account_id: int, d: str, nxt, gap: int) -> BalanceOn:
@@ -322,6 +345,8 @@ def balances_on(conn: sqlite3.Connection, day: date,
             "balance_cents": b.cents if b else None,
             "range_cents": list(b.range_cents) if b and b.range_cents else None,
             "snapshot_cents": b.snapshot_cents if b else None,
+            "checked_with": b.checked_with if b else None,
+            "diverges": b.diverges if b else False,
             "source": b.source if b else None, "as_of": b.as_of if b else None,
             "origin": b.origin if b else None,
             "captured_at": b.captured_at if b else None,

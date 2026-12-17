@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -225,6 +226,41 @@ def test_later_ofx_with_hour_replaces_partial_pluggy_capture(conn, tmp_path):
                         account_id=acc)
     assert report.balance == "ignorado" and "mais tarde" in report.balance_note
     assert _ofx_snaps(conn) == [("2026-11-05", 10050, "ofx")]
+
+
+AT = datetime(2026, 11, 5, 17, 0, tzinfo=timezone.utc)   # importação às 14:00 de 05/11 (SP)
+
+
+def test_dtasof_hour_after_import_is_unknown_hour_and_loses_to_pluggy(conn, tmp_path):
+    """DTASOF 23:59:59 num arquivo importado às 14:00 do mesmo dia: a hora não pode ser real. Não
+    vale como fim de dia nem vence a captura Pluggy com hora; vira hora não informada, avisando."""
+    late = _with_dtasof(tmp_path, "20261105235959[-3:BRT]")
+    report = import_ofx(conn, late, new_account_name="Sem Pluggy", at=AT)
+    assert report.balance == "gravado"
+    assert conn.execute("SELECT captured_at FROM account_snapshots").fetchone()[0] == "2026-11-05"
+    assert "DTASOF 23:59 de 05/11/2026" in report.balance_note
+    assert "posterior à importação: tratada como hora não informada" in report.balance_note
+    acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    conn.execute("UPDATE account_snapshots SET balance_cents = 1, source = 'pluggy',"
+                 " captured_at = '2026-11-05T13:00:00+00:00'")       # Pluggy às 10:00
+    report = import_ofx(conn, late, account_id=acc, at=AT)
+    assert report.balance == "ignorado" and _ofx_snaps(conn) == [("2026-11-05", 1, "pluggy")]
+    assert "tem hora e esta não" in report.balance_note and "posterior à importação" in report.balance_note
+    # importado depois desse instante (00:00 de 06/11), a mesma hora é plausível e vale
+    after = datetime(2026, 11, 6, 3, 0, tzinfo=timezone.utc)
+    report = import_ofx(conn, late, account_id=acc, at=after)
+    assert report.balance == "substituido" and "posterior" not in report.balance_note
+    assert _ofx_snaps(conn) == [("2026-11-05", 10050, "ofx")]
+
+
+def test_dtasof_date_after_import_is_rejected(conn, tmp_path):
+    report = import_ofx(conn, _with_dtasof(tmp_path, "20261106"), new_account_name="S", at=AT)
+    assert report.balance == "ignorado" and _ofx_snaps(conn) == []
+    assert "DTASOF 06/11/2026" in report.balance_note and "posterior à importação (05/11/2026)" in (
+        report.balance_note)
+    acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    stmt = parse_statement(_with_dtasof(tmp_path, "20261106", "p.ofx").read_bytes(), "p.ofx")
+    assert preview(conn, stmt, acc, at=AT).balance == "ignorado"   # a prévia diz o mesmo
 
 
 def test_import_report_explains_balance_outcome(conn):
