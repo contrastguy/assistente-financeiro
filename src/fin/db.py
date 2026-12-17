@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
 from fin.normalize import fold
-
-SCHEMA_VERSION = 1
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -35,19 +35,9 @@ def _table_sql(conn: sqlite3.Connection, name: str) -> str | None:
     return row[0] if row else None
 
 
-def _prepare_proposals(conn: sqlite3.Connection) -> None:
-    """O CHECK de proposals.kind não muda com ALTER: se a tabela ainda tem um DDL antigo (sem
-    add_transaction), faz backup, renomeia e deixa o schema.sql recriar; `_finish_proposals`
-    copia as linhas."""
-    sql = _table_sql(conn, "proposals")
-    if (sql is not None and "add_transaction" not in sql
-            and _table_sql(conn, "proposals_old") is None):
-        _backup(conn, "arquivos")
-        conn.execute("ALTER TABLE proposals RENAME TO proposals_old")
-        conn.commit()
-
-
 def _finish_proposals(conn: sqlite3.Connection) -> None:
+    """Sobra de uma recriação antiga interrompida (código de antes da E9 renomeava `proposals`
+    para `proposals_old`): copia as linhas para a tabela nova e apaga a velha."""
     if _table_sql(conn, "proposals_old") is None:
         return
     conn.execute(f"INSERT OR IGNORE INTO proposals({_PROPOSAL_COLS})"
@@ -96,14 +86,105 @@ def _add_outbox_urgency(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _schema_sql() -> str:
+    return resources.files("fin").joinpath("schema.sql").read_text(encoding="utf-8")
+
+
+def _create_sql(name: str) -> str:
+    """O `CREATE TABLE IF NOT EXISTS <name> (...) STRICT;` do schema.sql (fonte única do DDL)."""
+    m = re.search(rf"CREATE TABLE IF NOT EXISTS {name} \(.*?\) STRICT;", _schema_sql(), re.S)
+    if m is None:  # pragma: no cover - schema.sql quebrado é erro de programação
+        raise RuntimeError(f"DDL de {name} não encontrado no schema.sql")
+    return m.group(0)
+
+
+def _version(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0]
+
+
+# --- migrações numeradas -------------------------------------------------------------------
+# Cada passo roda uma vez, numa transação só (BEGIN IMMEDIATE), com backup pela API do SQLite
+# antes. Banco novo nasce direto na versão mais alta pelo schema.sql, sem backup. A versão é a
+# MAX(version) de schema_version; o esquema antigo é reconhecido pela versão, nunca pelo texto
+# do DDL.
+
+
+def _rebuild_proposals(conn: sqlite3.Connection) -> None:
+    """Recria `proposals` com o DDL atual do schema.sql (sem CHECK em `kind`: o tipo é validado
+    no código). Mesmas colunas e linhas; a contagem é conferida antes de apagar a velha."""
+    ddl = _create_sql("proposals").replace("IF NOT EXISTS proposals (", "proposals_new (", 1)
+    conn.execute("DROP TABLE IF EXISTS proposals_new")
+    conn.execute(ddl)
+    conn.execute(f"INSERT INTO proposals_new({_PROPOSAL_COLS}) SELECT {_PROPOSAL_COLS} FROM proposals")
+    before = conn.execute("SELECT count(*) FROM proposals").fetchone()[0]
+    after = conn.execute("SELECT count(*) FROM proposals_new").fetchone()[0]
+    if before != after:  # pragma: no cover - INSERT ... SELECT da mesma transação
+        raise sqlite3.IntegrityError(f"proposals: {before} linhas antes, {after} depois")
+    conn.execute("DROP TABLE proposals")
+    conn.execute("ALTER TABLE proposals_new RENAME TO proposals")
+
+
+_E9_0_TABLES = ("account_snapshots", "api_quota", "api_cache", "message_details")
+_E9_0_OUTBOX = (("source", "TEXT"),
+                ("format", "TEXT NOT NULL DEFAULT 'html'"),
+                ("expires_at", "TEXT"))
+
+
+def _m2(conn: sqlite3.Connection) -> None:
+    """E9.0: saldo diário, cota/cache da Alpha Vantage, detalhes persistentes, `outbox` com
+    origem/formato/validade e `proposals` sem CHECK em `kind`."""
+    for name in _E9_0_TABLES:
+        conn.execute(_create_sql(name))
+    for column, decl in _E9_0_OUTBOX:
+        if not _has_column(conn, "outbox", column):
+            conn.execute(f"ALTER TABLE outbox ADD COLUMN {column} {decl}")
+    _rebuild_proposals(conn)
+
+
+Migration = tuple[int, str, Callable[[sqlite3.Connection], None]]
+MIGRATIONS: tuple[Migration, ...] = ((2, "e9-0-base", _m2),)
+SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def _first_pending(conn: sqlite3.Connection) -> Migration | None:
+    """Primeira migração que falta num banco que já existe (sem schema_version conta como 0)."""
+    current = _version(conn) if _table_sql(conn, "schema_version") is not None else 0
+    return next((m for m in MIGRATIONS if m[0] > current), None)
+
+
+def _run_migrations(conn: sqlite3.Connection, backed_up: int | None = None) -> None:
+    for version, label, step in MIGRATIONS:
+        if _version(conn) >= version:
+            continue
+        if version != backed_up:
+            _backup(conn, label)  # se a cópia falha, o erro sobe e nada muda
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")  # outro processo migrando espera aqui (busy_timeout)
+        try:
+            if _version(conn) < version:  # outro processo pode ter terminado enquanto esperávamos
+                step(conn)
+                conn.execute("INSERT INTO schema_version(version) VALUES (?)", (version,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+
 def migrate(conn: sqlite3.Connection) -> None:
-    sql = resources.files("fin").joinpath("schema.sql").read_text(encoding="utf-8")
+    fresh = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
     _add_outbox_urgency(conn)  # primeiro: o backup é do banco como estava
     if _table_sql(conn, "outbox") is not None and _table_sql(conn, "investor_profiles") is None:
         _backup(conn, "e7-carteira")  # banco que já existe vai ganhar as tabelas da E7
-    _prepare_proposals(conn)
-    conn.executescript(sql)
+    # o schema.sql abaixo já cria as tabelas novas num banco antigo: o backup da primeira
+    # migração que falta vem antes dele
+    first = None if fresh else _first_pending(conn)
+    if first is not None:
+        _backup(conn, first[1])
+    conn.executescript(_schema_sql())
     _finish_proposals(conn)
-    if conn.execute("select count(*) from schema_version").fetchone()[0] == 0:
-        conn.execute("insert into schema_version(version) values (?)", (SCHEMA_VERSION,))
+    if _version(conn) == 0:
+        # banco novo já nasce no esquema mais recente; um antigo ainda sem versão é o 1
+        conn.execute("INSERT INTO schema_version(version) VALUES (?)",
+                     (SCHEMA_VERSION if fresh else 1,))
     conn.commit()
+    _run_migrations(conn, backed_up=first[0] if first is not None else None)

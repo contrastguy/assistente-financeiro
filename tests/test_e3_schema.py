@@ -33,10 +33,11 @@ def test_new_tables_exist(conn):
 
 
 def test_new_proposal_kinds_accepted(conn):
-    for kind in ("set_goal", "remove_goal", "set_card_share"):
+    # desde a migração 2 o banco não lista os tipos: quem valida é chat/proposals.py
+    for kind in ("set_goal", "remove_goal", "set_card_share", "add_transaction", "add_agent"):
         _insert(conn, kind)
     with pytest.raises(sqlite3.IntegrityError):
-        _insert(conn, "inventado")
+        _insert(conn, None)
 
 
 def test_migrate_rebuilds_old_proposals_table_keeping_rows(tmp_path):
@@ -50,7 +51,7 @@ def test_migrate_rebuilds_old_proposals_table_keeping_rows(tmp_path):
     rows = conn.execute("SELECT id, kind, status FROM proposals ORDER BY id").fetchall()
     assert [(r[0], r[1], r[2]) for r in rows] == [(7, "set_budget", "pending"),
                                                    (9, "add_watch_rule", "pending")]
-    _insert(conn, "set_goal")  # o CHECK novo vale
+    _insert(conn, "set_goal")  # tipo que o CHECK antigo recusava
     assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name='proposals_old'").fetchone()[0] == 0
     migrate(conn)  # idempotente
     assert conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 3

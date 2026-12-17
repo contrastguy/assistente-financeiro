@@ -129,7 +129,7 @@ def test_migration_backs_up_then_accepts_the_new_kind(tmp_path):
     conn.commit()
     migrate(conn)
     migrate(conn)
-    backups = list(tmp_path.glob("fin.db.bak-pre-arquivos-*"))
+    backups = list(tmp_path.glob("fin.db.bak-pre-e9-0-base-*"))
     assert len(backups) == 1
     old = sqlite3.connect(backups[0])
     assert "add_transaction" not in old.execute(
