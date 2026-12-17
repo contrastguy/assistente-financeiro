@@ -234,7 +234,10 @@ def status(conn: sqlite3.Connection) -> Card:
         if r["health_level"] != "OK":
             line += f"\n   {esc(r['health_message'])}"
         lines.append(line)
-    return Card(Html(bold(head) + "\n\n" + "\n\n".join(lines)))
+    from fin.ops.backup import describe
+    backup = describe(conn)
+    tail = "💾 " + esc(backup[0]) + "".join("\n⚠️ " + esc(b) for b in backup[1:])
+    return Card(Html(bold(head) + "\n\n" + "\n\n".join(lines) + "\n\n" + tail))
 
 
 # ---------------------------------------------------------------- ajuda

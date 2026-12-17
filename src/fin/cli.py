@@ -22,8 +22,8 @@ import typer
 
 from fin import queries
 from fin.categories import add_rule, list_rules
-from fin.config import (ConfigError, Settings, load_db_path, load_pdf_passwords, load_settings,
-                        load_telegram_settings, load_telegram_token)
+from fin.config import (ConfigError, Settings, load_backup_dir, load_db_path, load_pdf_passwords,
+                        load_settings, load_telegram_settings, load_telegram_token)
 from fin.db import connect, migrate
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
@@ -456,10 +456,12 @@ def telegram_chat_id() -> None:
 @app.command()
 def status(json_out: JsonOpt = False) -> None:
     """Saúde de cada conexão, validade do consentimento e último sync bem-sucedido."""
+    from fin.ops.backup import describe
     with _errors(), _open(load_db_path()) as conn:
         rows = queries.status(conn)
         active = {r[0] for r in conn.execute("SELECT id FROM items WHERE active=1")}
         warnings = queries.renewal_warnings(conn, _today())
+        backup_lines = describe(conn)
     for r in rows:
         r["active"] = r["item_id"] in active
         r["renewal_warnings"] = [w for w in warnings if w["item_id"] == r["item_id"]]
@@ -477,9 +479,55 @@ def status(json_out: JsonOpt = False) -> None:
                        f"  Atualizado no banco: {_br_datetime(r['last_updated_at'])}")
         for w in warnings:
             typer.echo(f"AVISO {w['message']}")
+        typer.echo(backup_lines[0])
+        for line in backup_lines[1:]:
+            typer.echo(f"AVISO {line}")
     # item inativo (removido/renovado) não alarma: o ERRO dele ficou no passado
     if any(r["active"] and r["health_level"] == "ERRO" for r in rows):
         raise typer.Exit(1)
+
+
+@app.command()
+def backup(
+    diario: Annotated[bool, typer.Option(
+        "--diario", help="Faz o backup do dia, se ainda não foi feito (é o que o run-sync faz).")] = False,
+    destino: Annotated[Path | None, typer.Option(
+        "--destino", help="Pasta dos backups (padrão: FIN_BACKUP_DIR ou E:\\Backups\\fin).")] = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Backup do banco pela API do SQLite, 1 por dia, retenção 7 diários + 4 semanais.
+
+    Sem `--diario` só mostra o último backup. Disco ausente ou cheio não é erro do comando (sai
+    com 0): fica em `backup_error`, aparece no `fin status` e vira no máximo 1 aviso por semana.
+    """
+    from fin.ops import backup as ops
+    with _errors():
+        db_path = load_db_path()
+        dest = destino or load_backup_dir()
+        with _open(db_path):  # migra antes, como os outros comandos
+            pass
+        result = ops.daily_backup(db_path, dest, _today(), now_utc=_now_utc()) if diario else None
+        with _open(db_path) as conn:
+            lines = ops.describe(conn)
+    if json_out:
+        data: dict[str, Any] = {"destino": str(dest), "estado": lines}
+        if result is not None:
+            data.update(asdict(result), path=str(result.path) if result.path else None)
+        return _print_json(data)
+    if result is None:
+        typer.echo(f"Pasta: {dest}")
+    elif result.status == "ok":
+        busy = " (checkpoint ocupado; o WAL foi copiado pela API)" if result.checkpoint_busy else ""
+        typer.echo(f"Backup de hoje gravado: {result.path}{busy}")
+    elif result.status == "ja_feito":
+        typer.echo(f"O backup de hoje já existe: {result.path}")
+    else:
+        aviso = "aviso enfileirado" if result.warned else "já avisado nesta semana"
+        typer.echo(f"AVISO o backup de hoje falhou: {result.error} ({aviso}; o sync não é afetado)")
+    if result is not None and result.pruned:
+        typer.echo(f"Retenção: {len(result.pruned)} backup(s) antigo(s) apagado(s).")
+    for line in lines:
+        typer.echo(line)
 
 
 @app.command()
