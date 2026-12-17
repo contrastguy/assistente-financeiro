@@ -26,6 +26,7 @@ Copie `.env.example` para `.env` na raiz do projeto (ignorado pelo git):
 | `PLUGGY_CLIENT_SECRET` | client secret |
 | `PLUGGY_ITEM_IDS` | Item IDs separados por vírgula |
 | `FIN_DB_PATH` | opcional; padrão `data/fin.db` |
+| `FIN_BACKUP_DIR` | opcional; pasta do backup diário, caminho absoluto; padrão `E:\Backups\fin` |
 
 ## Comandos
 
@@ -49,6 +50,7 @@ Todos aceitam `--json`.
 | `fin reserva` | quantos meses do custo de vida a liquidez imediata cobre |
 | `fin ask "pergunta"` | pergunta à IA como no Telegram, com resposta e consumo |
 | `fin fechamento [AAAA-MM] [--sem-ia] [--saida PASTA] [--auto]` | fechamento do mês (números, gráficos PNG e análise da IA); sem `--auto` é só um ensaio no PC, nunca envia ao Telegram |
+| `fin backup [--diario] [--destino PASTA] [--novo-disco]` | sem `--diario` mostra o último backup; com ele faz o backup do dia (veja abaixo) |
 
 Use `uv run python -m fin ...` (não `uv run fin`: o Controle de Aplicativo do Windows bloqueia o `fin.exe` gerado pelo uv). Valor que a Pluggy não informou (saldo, total de fatura) aparece como `-`.
 
@@ -65,6 +67,15 @@ pwsh scripts\register-tasks.ps1 -Unregister  # remove
 ```
 
 Roda `fin sync` diariamente às 07:00 e no logon. Logs em `data\logs\` (30 dias).
+
+### Backup
+
+No fim de cada coleta o `run-sync` roda `fin backup --diario`: 1 cópia por dia do banco (pela API de backup do SQLite, conferida com `quick_check`) em `FIN_BACKUP_DIR`, como `fin-AAAA-MM-DD.db`. Guarda os 7 mais recentes e o último de cada uma das 4 semanas anteriores.
+
+- **RPO de até ~24 h:** o que entrar no banco depois da cópia do dia só vai para o backup do dia seguinte (mais, se o PC ficar desligado).
+- Disco ausente, cheio ou **trocado** (a pasta tem um marcador `.fin-backup-id`; outro disco com a mesma letra não recebe backup) não derruba o sync: aparece em `fin status` e `/status`, com no máximo 1 aviso por semana no Telegram. Se trocou de disco de propósito: `fin backup --diario --novo-disco`.
+- O `fin vigia` avisa (no máximo 1 vez por semana) se o último backup tiver mais de 48 h, mesmo que o `fin backup` nem esteja rodando.
+- Para restaurar: pare o bot e a tarefa, copie o `fin-AAAA-MM-DD.db` escolhido sobre o `fin.db` (apague `fin.db-wal` e `fin.db-shm` antes) e rode `fin status`.
 
 ## Telegram
 

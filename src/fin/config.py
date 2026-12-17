@@ -56,8 +56,12 @@ def load_db_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def load_backup_dir(env: Mapping[str, str] | None = None) -> Path:
-    """Pasta do backup diário (FIN_BACKUP_DIR; padrão E:\\Backups\\fin)."""
-    return Path((_environ(env).get("FIN_BACKUP_DIR") or "").strip() or DEFAULT_BACKUP_DIR)
+    """Pasta do backup diário (FIN_BACKUP_DIR; padrão E:\\Backups\\fin). Tem de ser absoluta:
+    relativa dependeria do diretório em que a tarefa agendada roda."""
+    raw = (_environ(env).get("FIN_BACKUP_DIR") or "").strip()
+    if raw and not Path(raw).is_absolute():
+        raise ConfigError("FIN_BACKUP_DIR tem de ser um caminho absoluto (ex.: E:\\Backups\\fin)")
+    return Path(raw or DEFAULT_BACKUP_DIR)
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:

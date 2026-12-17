@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import string
+import subprocess
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -12,11 +14,29 @@ from fin import cli
 from fin.cli import app
 from fin.db import connect, migrate
 from fin.ops import backup
-from fin.ops.backup import daily_backup, describe, prune
+from fin.ops.backup import MARKER, PruneResult, check_stale, daily_backup, describe, prune
 
 TODAY = date(2026, 12, 17)  # quinta-feira
 NOW = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
 STARTED = "2026-12-17T10:59:00+00:00"
+
+
+@pytest.fixture(autouse=True)
+def acl_calls(monkeypatch):
+    """icacls nunca roda de verdade nos testes: registra o comando e devolve sucesso."""
+    calls = []
+
+    def fake(cmd):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(backup, "_run", fake)
+    monkeypatch.setattr(backup, "STATE_RETRY_S", 0)
+    return calls
+
+
+def _names(dest):
+    return sorted(p.name for p in dest.iterdir())
 
 
 def _add_run(conn, started=STARTED):
@@ -57,7 +77,7 @@ def test_e3_row_still_in_the_wal_goes_into_the_backup(conn, tmp_path, monkeypatc
     assert (r.status, r.path, r.checkpoint_busy) == ("ok", dest / "fin-2026-12-17.db", True)
     assert wal.stat().st_size > 0  # a linha só estava no WAL: veio pela API, não pelo arquivo
     assert _open_copy(r.path) == (["ok"], "delete", STARTED)
-    assert sorted(p.name for p in dest.iterdir()) == ["fin-2026-12-17.db"]  # sem -wal/-shm/tmp
+    assert _names(dest) == [MARKER, "fin-2026-12-17.db"]  # sem -wal/-shm/tmp
     assert _state(conn, "last_backup_at") == "2026-12-17T11:00:00+00:00"
 
 
@@ -98,7 +118,7 @@ def test_second_run_on_the_same_day_does_not_copy_again(conn, tmp_path):
     _add_run(conn, "2026-12-17T15:00:00+00:00")
     again = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW + timedelta(hours=4))
     assert again.status == "ja_feito" and again.path == first.path
-    assert first.path.stat().st_mtime_ns == mtime and len(list(dest.iterdir())) == 1
+    assert first.path.stat().st_mtime_ns == mtime and _names(dest) == [MARKER, "fin-2026-12-17.db"]
     assert _state(conn, "last_backup_at") == "2026-12-17T11:00:00+00:00"
 
 
@@ -107,18 +127,29 @@ def test_copy_that_fails_quick_check_is_discarded(conn, tmp_path, monkeypatch):
     dest = tmp_path / "bk"
     r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
     assert r.status == "falhou" and "quick_check" in r.error
-    assert list(dest.iterdir()) == []  # nem o final nem o temporário
+    assert _names(dest) == [MARKER]  # nem o final nem o temporário
     assert _state(conn, "last_backup_at") is None
     assert json.loads(_state(conn, "backup_error"))["reason"] == r.error
 
 
-def test_copy_that_does_not_match_the_last_sync_is_discarded(conn, tmp_path, monkeypatch):
-    answers = iter(["2026-12-17T10:00:00+00:00", "2026-12-17T10:59:00+00:00"])  # cópia, banco
+@pytest.mark.parametrize("before, copied, ok", [
+    ("2026-12-17T10:59:00+00:00", "2026-12-17T10:00:00+00:00", False),  # cópia mais velha
+    ("2026-12-17T10:59:00+00:00", None, False),
+    ("2026-12-17T10:59:00+00:00", "2026-12-17T10:59:00+00:00", True),
+    ("2026-12-17T10:59:00+00:00", "2026-12-17T11:00:00+00:00", True),  # sync no meio da cópia
+    (None, None, True),  # banco sem sync ainda
+])
+def test_copy_check_reads_the_last_sync_before_copying_and_accepts_newer(conn, tmp_path, monkeypatch,
+                                                                       before, copied, ok):
+    answers = iter([before, copied])  # 1º o banco (antes do src.backup), depois a cópia
     monkeypatch.setattr(backup, "_last_sync", lambda c: next(answers))
     dest = tmp_path / "bk"
     r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
-    assert r.status == "falhou" and "último sync diferente" in r.error
-    assert list(dest.iterdir()) == []
+    if ok:
+        assert r.status == "ok" and _names(dest) == [MARKER, "fin-2026-12-17.db"]
+    else:
+        assert r.status == "falhou" and "último sync mais antigo" in r.error
+        assert _names(dest) == [MARKER]
 
 
 # ---------------------------------------------------------------- disco ausente ou cheio (E5)
@@ -129,6 +160,7 @@ def test_e5_destination_that_cannot_be_created_records_error_and_warns_once_a_we
     dest = blocker / "Backups" / "fin"
     r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
     assert r.status == "falhou" and r.warned and "indisponível" in r.error
+    assert "Temp" not in r.error and "Backups" not in r.error  # sem caminho para o usuário
     err = json.loads(_state(conn, "backup_error"))
     assert err == {"at": "2026-12-17T11:00:00+00:00", "day": "2026-12-17", "reason": r.error}
     [(text, urgency, source, fmt, expires)] = _outbox(conn)
@@ -161,18 +193,22 @@ def test_full_disk_is_reported_before_copying(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
     dest = tmp_path / "bk"
     r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
-    assert r.status == "falhou" and r.error.endswith("cheio") and list(dest.iterdir()) == []
+    assert r.status == "falhou" and r.error.endswith("cheio") and _names(dest) == [MARKER]
 
 
 def test_success_after_failure_clears_the_error_and_status_shows_both(conn, tmp_path, monkeypatch):
+    real = backup._free_bytes
     monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
     daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=NOW)
-    lines = describe(conn)
+    lines = describe(conn, NOW)
     assert lines[0] == "Último backup: nenhum ainda" and lines[1].startswith("O backup de 17/12/2026 falhou")
-    monkeypatch.undo()
-    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=NOW + timedelta(hours=1))
+    assert _state(conn, "backup_error_warned_at")
+    monkeypatch.setattr(backup, "_free_bytes", real)
+    later = NOW + timedelta(hours=1)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=later)
     assert r.status == "ok" and _state(conn, "backup_error") is None
-    assert describe(conn) == ["Último backup: 17/12/2026 09:00"]  # horário de Brasília
+    assert _state(conn, "backup_error_warned_at") is None  # item 8: a próxima falha avisa na hora
+    assert describe(conn, later) == ["Último backup: 17/12/2026 09:00"]  # horário de Brasília
 
 
 def test_status_card_shows_the_last_backup(conn, tmp_path):
@@ -207,9 +243,9 @@ def test_e4_retention_keeps_7_daily_and_4_sundays_and_ignores_other_files(tmp_pa
         _touch(dest, name)
     (dest / "fin-2026-10-02.db").mkdir()
 
-    removed = prune(dest, TODAY)
+    out = prune(dest, TODAY)
     kept = {d for d in days[:7]} | set(sundays[:4])
-    assert len(removed) == 9
+    assert len(out.removed) == 9 and out.failures == 0  # o .tmp é recente: fica
     left = sorted(p.name for p in dest.iterdir())
     assert left == sorted([f"fin-{d.isoformat()}.db" for d in kept] + foreign + ["fin-2026-10-02.db"])
 
@@ -221,11 +257,11 @@ def test_week_without_sunday_keeps_its_last_backup(tmp_path):
     older = [date(2026, 12, 3), date(2026, 12, 5)]  # quinta e sábado, sem domingo na semana
     for d in recent + older:
         _touch(dest, f"fin-{d.isoformat()}.db")
-    assert prune(dest, TODAY) == ["fin-2026-12-03.db"]
+    assert prune(dest, TODAY) == PruneResult(["fin-2026-12-03.db"], 0)
 
 
 def test_prune_on_missing_folder_does_nothing(tmp_path):
-    assert prune(tmp_path / "nao-existe", TODAY) == []
+    assert prune(tmp_path / "nao-existe", TODAY) == PruneResult([], 1)  # conta como falha
 
 
 # ---------------------------------------------------------------- CLI
@@ -276,3 +312,301 @@ def test_cli_backup_without_flag_only_reads(cli_db, tmp_path):
     r = CliRunner().invoke(app, ["backup", "--destino", str(tmp_path / "bk")])
     assert r.exit_code == 0 and "Último backup: nenhum ainda" in r.stdout
     assert not (tmp_path / "bk").exists()
+
+
+# ---------------------------------------------------------------- corretivo T3 (fix1)
+
+def _first_backup(conn, tmp_path, dest=None):
+    _add_run(conn)
+    dest = dest or tmp_path / "bk"
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
+    assert r.status == "ok"
+    return dest
+
+
+@pytest.mark.parametrize("damage", ["vazio", "cabecalho", "truncado"])
+def test_existing_file_of_the_day_that_fails_validation_goes_to_bad_and_is_redone(
+        conn, tmp_path, damage):
+    dest = _first_backup(conn, tmp_path)
+    final = dest / "fin-2026-12-17.db"
+    good = final.read_bytes()
+    final.write_bytes({"vazio": b"", "cabecalho": b"x" * 8192, "truncado": good[:4096]}[damage])
+    conn.execute("INSERT INTO app_state(key, value) VALUES ('backup_error', '{\"reason\": \"x\"}')")
+    conn.commit()
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW + timedelta(hours=4))
+    assert r.status == "ok" and any("separado como .bad" in n for n in r.notes)
+    bad = [n for n in _names(dest) if n.endswith(".bad")]
+    assert len(bad) == 1 and bad[0].startswith("fin-2026-12-17.db.")
+    assert _open_copy(final) == (["ok"], "delete", STARTED)
+    assert _state(conn, "backup_error") is None
+    assert prune(dest, TODAY).removed == []  # .bad fica fora da retenção
+
+
+def test_good_file_of_the_day_is_kept_and_clears_an_old_error(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    conn.execute("INSERT INTO app_state(key, value) VALUES ('backup_error', '{\"reason\": \"x\"}')")
+    conn.commit()
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW + timedelta(hours=4))
+    assert r.status == "ja_feito" and r.notes == [] and _state(conn, "backup_error") is None
+
+
+def test_marker_is_written_on_the_first_copy_and_saved_in_app_state(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    guid = (dest / MARKER).read_text(encoding="ascii")
+    assert len(guid) == 36 and _state(conn, "backup_volume_id") == guid
+
+
+def test_swapped_volume_with_missing_folder_fails_without_creating_anything(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    for p in dest.iterdir():
+        p.unlink()
+    dest.rmdir()
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and r.error.startswith(f"disco {dest.drive} não é o do backup")
+    assert not dest.exists() and r.warned
+    assert "não é o do backup" in _outbox(conn)[0][0]
+
+
+def test_swapped_volume_with_other_marker_fails_without_copying(conn, tmp_path):
+    dest = _first_backup(conn, tmp_path)
+    (dest / MARKER).write_text("00000000-0000-4000-8000-000000000000", encoding="ascii")
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and "não é o do backup" in r.error
+    assert "fin-2026-12-18.db" not in _names(dest)
+    (dest / MARKER).unlink()  # marcador sumido também reprova
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=2), now_utc=NOW + timedelta(days=2))
+    assert r.status == "falhou" and "não é o do backup" in r.error
+
+
+def test_new_volume_flag_accepts_a_new_disk_with_a_new_marker(conn, tmp_path):
+    old = _first_backup(conn, tmp_path)
+    guid = _state(conn, "backup_volume_id")
+    new = tmp_path / "outro"
+    r = daily_backup(tmp_path / "fin.db", new, TODAY + timedelta(days=1),
+                     now_utc=NOW + timedelta(days=1), new_volume=True)
+    assert r.status == "ok" and (new / MARKER).read_text(encoding="ascii") != guid
+    assert _state(conn, "backup_volume_id") == (new / MARKER).read_text(encoding="ascii")
+    assert (old / MARKER).read_text(encoding="ascii") == guid  # o disco antigo não é tocado
+
+
+def test_backup_from_before_the_marker_adopts_the_existing_folder(conn, tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    conn.execute("INSERT INTO app_state(key, value) VALUES ('last_backup_at', '2026-12-16T11:00:00+00:00')")
+    _add_run(conn)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW)
+    assert r.status == "ok" and _state(conn, "backup_volume_id") == (dest / MARKER).read_text(encoding="ascii")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="icacls só no Windows")
+def test_acl_is_restricted_only_when_the_code_creates_the_folder(conn, tmp_path, acl_calls):
+    dest = _first_backup(conn, tmp_path)
+    [cmd] = acl_calls
+    assert cmd[:4] == ["icacls", str(dest), "/inheritance:r", "/grant:r"]
+    assert cmd[4].endswith(":(OI)(CI)F") and "*S-1-5-18:(OI)(CI)F" in cmd
+    assert "*S-1-5-32-544:(OI)(CI)F" in cmd  # Administradores pelo SID, sem depender do idioma
+    existing = tmp_path / "existente"
+    existing.mkdir()
+    daily_backup(tmp_path / "fin.db", existing, TODAY, now_utc=NOW, new_volume=True)
+    assert len(acl_calls) == 1  # pasta que já existia: nunca mexe na ACL
+
+
+@pytest.mark.skipif(os.name != "nt", reason="icacls só no Windows")
+@pytest.mark.parametrize("outcome", ["codigo", "excecao"])
+def test_acl_failure_is_a_note_not_a_backup_error(conn, tmp_path, monkeypatch, outcome):
+    def fake(cmd):
+        if outcome == "excecao":
+            raise FileNotFoundError(2, "icacls não encontrado")
+        return subprocess.CompletedProcess(cmd, 5, "", "Acesso negado.")
+
+    monkeypatch.setattr(backup, "_run", fake)
+    dest = _first_backup(conn, tmp_path)
+    r_note = _state(conn, "backup_note")
+    assert r_note and r_note.startswith("acesso à pasta de backup não restringido")
+    assert _state(conn, "backup_error") is None and (dest / "fin-2026-12-17.db").is_file()
+    assert describe(conn, NOW)[-1] == f"Nota do backup: {r_note}"
+
+
+def test_prune_removes_temporary_files_older_than_one_day(tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    old, fresh = dest / ".fin-2026-12-10.db.999.tmp", dest / ".fin-2026-12-17.db.123.tmp"
+    for p in (old, fresh, dest / ".outro.tmp"):
+        p.write_bytes(b"x")
+    two_days_ago = time.time() - 2 * 24 * 3600
+    os.utime(old, (two_days_ago, two_days_ago))
+    os.utime(dest / ".outro.tmp", (two_days_ago, two_days_ago))
+    assert prune(dest, TODAY) == PruneResult([old.name], 0)
+    assert _names(dest) == [".fin-2026-12-17.db.123.tmp", ".outro.tmp"]
+
+
+def test_prune_counts_failures_and_daily_backup_shows_a_note(conn, tmp_path, monkeypatch):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    for i in range(1, 12):
+        _touch(dest, f"fin-2026-12-{i:02d}.db")
+    real = type(dest).unlink
+
+    def deny(self, *a, **kw):
+        if self.name.startswith("fin-"):
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(type(dest), "unlink", deny)
+    out = prune(dest, TODAY)
+    assert out.removed == [] and out.failures > 0
+    monkeypatch.setattr(type(dest), "unlink", real)
+
+    monkeypatch.setattr(backup, "prune", lambda d, t: PruneResult(["x"], 2))
+    _add_run(conn)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY, now_utc=NOW)
+    assert r.status == "ok" and r.prune_failures == 2
+    note = "a retenção não conseguiu apagar 2 arquivo(s) na pasta de backup"
+    assert _state(conn, "backup_note") == note and f"Nota do backup: {note}" in describe(conn, NOW)
+    monkeypatch.setattr(backup, "prune", lambda d, t: PruneResult([], 0))
+    daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY + timedelta(days=1),
+                 now_utc=NOW + timedelta(days=1))
+    assert _state(conn, "backup_note") is None  # some quando a retenção volta a funcionar
+
+
+def test_state_write_is_retried_once_and_never_raises(conn, tmp_path, monkeypatch):
+    calls = []
+
+    def locked(*a, **kw):
+        calls.append(1)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(backup, "_mark_done", locked)
+    _add_run(conn)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=NOW)
+    assert r.status == "ok" and not r.state_saved and len(calls) == 2
+    assert r.path.is_file()  # o arquivo não depende do app_state
+
+    monkeypatch.setattr(backup, "_record_failure", locked)
+    r = daily_backup(tmp_path / "fin.db", "relativo/bk", TODAY, now_utc=NOW)
+    assert r.status == "falhou" and not r.state_saved and len(calls) == 4
+
+    once = iter([sqlite3.OperationalError("database is locked")])
+    real = backup._set
+
+    def flaky(c, k, v):
+        err = next(once, None)
+        if err:
+            raise err
+        real(c, k, v)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(backup, "STATE_RETRY_S", 0)
+    monkeypatch.setattr(backup, "_run", lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(backup, "_set", flaky)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY + timedelta(days=1),
+                     now_utc=NOW + timedelta(days=1))
+    assert r.status == "ok" and r.state_saved and _state(conn, "last_backup_at")
+
+
+def test_relative_destination_is_rejected(conn, tmp_path):
+    r = daily_backup(tmp_path / "fin.db", "relativo/bk", TODAY, now_utc=NOW)
+    assert r.status == "falhou" and "absoluto" in r.error
+    assert not (tmp_path / "relativo").exists()
+
+
+def test_user_reason_is_short_and_has_no_path(conn, tmp_path, monkeypatch):
+    long_path = tmp_path / ("x" * 300)
+    monkeypatch.setattr(backup, "_copy", lambda *a: (_ for _ in ()).throw(
+        OSError(5, "Erro de E/S " + "y" * 400, str(long_path))))
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=NOW)
+    assert r.status == "falhou" and r.error.startswith("OSError: Erro de E/S")
+    assert len(r.error) <= backup.REASON_MAX and r.error.endswith("…")
+    assert "xxxx" not in r.error and "xxxx" not in _outbox(conn)[0][0]
+
+
+# ---------------------------------------------------------------- backup parado
+
+def _set_state(conn, key, value):
+    conn.execute("INSERT INTO app_state(key, value) VALUES (?, ?)", (key, value))
+    conn.commit()
+
+
+def test_describe_flags_a_stale_backup_and_an_empty_bank_is_not_alarmed(conn):
+    assert describe(conn, NOW) == ["Último backup: nenhum ainda"]  # banco vazio: sem alarme
+    _add_run(conn)
+    assert describe(conn, NOW)[1] == "Backup parado: nenhum backup feito ainda"
+    _set_state(conn, "last_backup_at", "2026-12-15T10:00:00+00:00")
+    assert describe(conn, NOW)[1] == "Backup parado: o último é de 15/12/2026 07:00, há mais de 48 h"
+    assert describe(conn, datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)) == [
+        "Último backup: 15/12/2026 07:00"]  # 47 h: ainda em dia
+
+
+def test_check_stale_warns_at_most_once_a_week(conn):
+    _set_state(conn, "last_backup_at", "2026-12-14T10:00:00+00:00")
+    seen = []
+    for hours in (0, 24, 24 * 6, 24 * 7, 24 * 8):
+        seen.append(check_stale(conn, NOW + timedelta(hours=hours)))
+    assert seen == [True, False, False, True, False]
+    [(text, urgency, source, fmt, expires), _] = _outbox(conn)
+    assert text.startswith("⚠️ O backup do banco está parado: o último é de 14/12/2026 07:00")
+    assert (urgency, source, fmt, expires) == ("immediate", "sistema", "text", None)
+
+
+def test_check_stale_without_any_backup_waits_48h_from_the_first_look(conn):
+    _add_run(conn)
+    assert not check_stale(conn, NOW)  # anota quando viu; o 1º backup roda logo depois do vigia
+    assert not check_stale(conn, NOW + timedelta(hours=47))
+    assert check_stale(conn, NOW + timedelta(hours=49))
+    assert "nenhum backup feito ainda" in _outbox(conn)[0][0]
+
+
+def test_check_stale_is_quiet_if_the_failure_warning_went_out_this_week(conn):
+    _set_state(conn, "last_backup_at", "2026-12-14T10:00:00+00:00")
+    _set_state(conn, "backup_error_warned_at", "2026-12-16T11:00:00+00:00")
+    assert not check_stale(conn, NOW) and _outbox(conn) == []
+
+
+def test_cli_vigia_enqueues_the_stale_backup_warning(cli_db, monkeypatch):
+    monkeypatch.setattr(cli, "_now_utc", lambda: NOW)
+    conn = connect(cli_db)
+    _set_state(conn, "last_backup_at", "2026-12-14T10:00:00+00:00")
+    conn.close()
+    r = CliRunner().invoke(app, ["vigia"])
+    assert r.exit_code == 0, r.output
+    assert "AVISO backup parado há mais de 48 h: aviso enfileirado." in r.stdout
+    r = CliRunner().invoke(app, ["vigia", "--json"])
+    assert r.exit_code == 0 and "AVISO" not in r.stdout  # JSON do vigia sem mudança
+    conn = connect(cli_db)
+    try:
+        assert [t for (t, *_) in _outbox(conn) if "parado" in t] and _state(conn, "backup_stale_warned_at")
+    finally:
+        conn.close()
+
+
+def test_cli_status_shows_stale_backup_and_json_has_backup_state(cli_db, monkeypatch):
+    from tests.factories import add_item
+    monkeypatch.setattr(cli, "_now_utc", lambda: NOW)
+    conn = connect(cli_db)
+    add_item(conn, "it1", level="OK", message="ok")
+    _set_state(conn, "last_backup_at", "2026-12-14T10:00:00+00:00")
+    conn.close()
+    r = CliRunner().invoke(app, ["status"])
+    assert "AVISO Backup parado: o último é de 14/12/2026 07:00" in r.stdout
+    r = CliRunner().invoke(app, ["status", "--json"])
+    [row] = json.loads(r.stdout)
+    assert row["item_id"] == "it1" and row["backup"]["last_backup_at"] == "2026-12-14T10:00:00+00:00"
+    assert row["backup"]["stale"].startswith("o último é de") and row["backup"]["error"] is None
+
+
+def test_cli_rejects_relative_destination_and_relative_env(cli_db, tmp_path, monkeypatch):
+    r = CliRunner().invoke(app, ["backup", "--diario", "--destino", "relativo\\bk"])
+    assert r.exit_code == 1 and "absoluto" in r.output and not (tmp_path / "relativo").exists()
+    monkeypatch.setenv("FIN_BACKUP_DIR", "relativo\\bk")
+    r = CliRunner().invoke(app, ["backup", "--diario"])
+    assert r.exit_code == 1 and "FIN_BACKUP_DIR" in r.output and "absoluto" in r.output
+
+
+def test_cli_novo_disco(cli_db, tmp_path):
+    runner = CliRunner()
+    assert runner.invoke(app, ["backup", "--diario", "--destino", str(tmp_path / "a")]).exit_code == 0
+    r = runner.invoke(app, ["backup", "--diario", "--destino", str(tmp_path / "b")])
+    assert "não é o do backup" in r.stdout and "--novo-disco" in r.stdout
+    r = runner.invoke(app, ["backup", "--diario", "--novo-disco", "--destino", str(tmp_path / "b")])
+    assert r.exit_code == 0 and "Backup de hoje gravado" in r.stdout
+    assert runner.invoke(app, ["backup", "--novo-disco"]).exit_code == 1

@@ -2,27 +2,44 @@
 
 Roda em processo separado, no fim do run-sync (`fin backup --diario`); não trava o bot:
 
-1. `PRAGMA wal_checkpoint(TRUNCATE)`. Se devolve "ocupado" (outro processo lendo), segue: a API
-   de backup copia o que ainda está no WAL do mesmo jeito.
-2. Copia pela API de backup do SQLite (nunca cópia do arquivo: o WAL ficaria de fora) para um
-   arquivo temporário na pasta de destino. A cópia fica em journal_mode=DELETE (um arquivo só,
-   sem -wal/-shm ao lado).
-3. Confere a cópia: `quick_check` = ok e `MAX(started_at)` de `sync_runs` igual ao do banco. Só
-   então renomeia para `fin-AAAA-MM-DD.db`; cópia reprovada é apagada.
-4. Grava `app_state.last_backup_at`, apaga `app_state.backup_error` e aplica a retenção.
+1. Confere o destino: caminho absoluto, unidade presente e, depois do primeiro backup, a mesma
+   pasta com o mesmo marcador `.fin-backup-id` (GUID também guardado em `app_state`). Pasta ou
+   marcador sumido/diferente = "disco E: não é o do backup": não cria pasta nem copia.
+   Na primeira vez cria a pasta e, só nesse caso, restringe o acesso (icacls, best-effort).
+2. Se o arquivo de hoje já existe e passa na conferência (tamanho, cabeçalho, quick_check), não
+   copia de novo. Se reprova, vira `.bad` (fora da retenção) e a cópia é refeita.
+3. `PRAGMA wal_checkpoint(TRUNCATE)`. Se devolve "ocupado", segue: a API de backup copia o que
+   ainda está no WAL do mesmo jeito.
+4. Copia pela API de backup do SQLite (nunca cópia do arquivo: o WAL ficaria de fora) para um
+   temporário; a cópia fica em journal_mode=DELETE (um arquivo só, sem -wal/-shm).
+5. Confere a cópia: `quick_check` = ok e `MAX(started_at)` de `sync_runs` >= o lido no banco
+   antes da cópia. Só então renomeia para `fin-AAAA-MM-DD.db`; cópia reprovada é apagada.
+6. Aplica a retenção e grava `app_state.last_backup_at` (apaga erro e avisos anteriores).
 
-Um por dia: se o arquivo de hoje já existe, não copia de novo. Disco ausente ou cheio e cópia
-reprovada não levantam exceção: viram `app_state.backup_error` e no máximo 1 aviso por semana na
-`outbox`. No banco, só escreve essas chaves de `app_state` e esse aviso.
+RPO: até ~24 h. É 1 cópia por dia, feita no fim do primeiro sync do dia; o que entrar no banco
+depois dela só vai para o backup do dia seguinte (e se o PC ficar desligado, a perda cresce até
+o próximo sync).
+
+Nunca levanta: disco ausente ou cheio, volume trocado, cópia reprovada e até falha ao gravar o
+estado no banco viram `backup_error`/log, com no máximo 1 aviso por semana na `outbox`. O vigia
+também chama `check_stale`: backup parado há mais de 48 h avisa mesmo se `fin backup` não roda.
+Texto que vai ao usuário leva só tipo do erro e motivo, sem caminho, até ~200 caracteres; o
+detalhe fica no log.
 """
 from __future__ import annotations
 
 import errno
+import getpass
 import json
+import logging
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,18 +47,34 @@ from pathlib import Path
 from fin.db import connect
 from fin.normalize import LOCAL_TZ
 
+log = logging.getLogger(__name__)
+
 DAILY_KEEP = 7
 WEEKLY_KEEP = 4
 WARN_EVERY = timedelta(days=7)
+STALE_AFTER = timedelta(hours=48)
+TMP_MAX_AGE_S = 24 * 3600
+REASON_MAX = 200
 CHECKPOINT_TIMEOUT_MS = 2000  # o checkpoint segura escritores do bot; não passa disso esperando
+STATE_RETRY_S = 0.5
 LAST_KEY = "last_backup_at"
 ERROR_KEY = "backup_error"
 WARNED_KEY = "backup_error_warned_at"
+STALE_WARNED_KEY = "backup_stale_warned_at"
+WATCH_KEY = "backup_watch_since"
+VOLUME_KEY = "backup_volume_id"
+NOTE_KEY = "backup_note"
+MARKER = ".fin-backup-id"
 _NAME_RE = re.compile(r"fin-(\d{4}-\d{2}-\d{2})\.db")
+_TMP_RE = re.compile(r"\.fin-\d{4}-\d{2}-\d{2}\.db\.\d+\.tmp")
+_HEADER = b"SQLite format 3\x00"
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_ADMINS_SID = "*S-1-5-32-544"  # Administradores, sem depender do idioma do Windows
+_SYSTEM_SID = "*S-1-5-18"  # SYSTEM ("SISTEMA" em algumas instalações), idem
 
 
 class BackupFailed(Exception):
-    """Falha esperada (disco, espaço, conferência): vira `backup_error`, não erro do comando."""
+    """Falha esperada (disco, volume, espaço, conferência): vira `backup_error`."""
 
 
 @dataclass
@@ -52,6 +85,15 @@ class BackupResult:
     checkpoint_busy: bool = False
     warned: bool = False  # aviso enfileirado agora (no máximo 1 por semana)
     pruned: list[str] = field(default_factory=list)
+    prune_failures: int = 0
+    notes: list[str] = field(default_factory=list)
+    state_saved: bool = True  # False: app_state não foi gravado (banco travado); ver o log
+
+
+@dataclass
+class PruneResult:
+    removed: list[str] = field(default_factory=list)
+    failures: int = 0  # iterdir/unlink que falharam
 
 
 def backup_name(day: date) -> str:
@@ -72,15 +114,120 @@ def _set(conn: sqlite3.Connection, key: str, value: str) -> None:
                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
 
+def _delete(conn: sqlite3.Connection, *keys: str) -> None:
+    conn.executemany("DELETE FROM app_state WHERE key = ?", [(k,) for k in keys])
+
+
 def _parse(iso: str | None) -> datetime | None:
     try:
-        return datetime.fromisoformat(iso) if iso else None
+        dt = datetime.fromisoformat(iso) if iso else None
     except ValueError:
         return None
+    if dt is not None and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _disk(dest_dir: Path) -> str:
     return f"disco {dest_dir.drive}" if dest_dir.drive else "pasta de destino"
+
+
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= REASON_MAX else text[:REASON_MAX - 1] + "…"
+
+
+def _exc_reason(exc: BaseException) -> str:
+    """Tipo + motivo, sem caminho (o `str` de OSError traz o arquivo; o strerror não)."""
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc.strerror}" if exc.strerror else type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _outbox(conn: sqlite3.Connection, text: str, now_utc: datetime) -> None:
+    when = _iso(now_utc)
+    # texto puro, sem validade: não usa format='html' nem expires_at (o flush ainda não os filtra)
+    conn.execute("INSERT INTO outbox(text, not_before, created_at, urgency, source)"
+                 " VALUES (?, ?, ?, 'immediate', 'sistema')", (text, when, when))
+
+
+def _recent(conn: sqlite3.Connection, key: str, now_utc: datetime) -> bool:
+    at = _parse(_get(conn, key))
+    return at is not None and now_utc - at < WARN_EVERY
+
+
+# ---------------------------------------------------------------- destino
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+
+
+def _restrict_acl(path: Path) -> list[str]:
+    """Só na pasta que este código acabou de criar: tira a herança e deixa o usuário atual,
+    SYSTEM e Administradores. Falha vira nota (e log), nunca erro do backup."""
+    if os.name != "nt":
+        return []
+    user = os.environ.get("USERNAME") or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN")
+    who = f"{domain}\\{user}" if domain else user
+    cmd = ["icacls", str(path), "/inheritance:r", "/grant:r", f"{who}:(OI)(CI)F",
+           f"{_SYSTEM_SID}:(OI)(CI)F", f"{_ADMINS_SID}:(OI)(CI)F"]
+    try:
+        proc = _run(cmd)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("backup: icacls não rodou em %s: %r", path, exc)
+        return [f"acesso à pasta de backup não restringido ({type(exc).__name__})"]
+    if proc.returncode != 0:
+        log.warning("backup: icacls saiu com %s em %s: %s", proc.returncode, path,
+                    ((proc.stdout or "") + (proc.stderr or "")).strip()[:500])
+        return [f"acesso à pasta de backup não restringido (icacls código {proc.returncode})"]
+    return []
+
+
+def _read_marker(marker: Path) -> str | None:
+    try:
+        text = marker.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return text if _GUID_RE.fullmatch(text) else None
+
+
+def _prepare_dest(conn: sqlite3.Connection, dest_dir: Path, new_volume: bool) -> tuple[str, list[str]]:
+    """Confere/cria a pasta e o marcador; devolve (GUID, notas)."""
+    disk = _disk(dest_dir)
+    if not dest_dir.is_absolute():
+        raise BackupFailed("o destino do backup não é um caminho absoluto")
+    if dest_dir.anchor and not Path(dest_dir.anchor).exists():
+        raise BackupFailed(f"{disk} indisponível")
+    known = None if new_volume else _get(conn, VOLUME_KEY)
+    had_backup = not new_volume and (known is not None or _get(conn, LAST_KEY) is not None)
+    exists = dest_dir.is_dir()
+    marker = dest_dir / MARKER
+    found = _read_marker(marker) if exists else None
+    hint = " (se trocou de disco de propósito: fin backup --diario --novo-disco)"
+    if had_backup and not exists:
+        log.warning("backup: a pasta %s sumiu depois de já ter tido backup", dest_dir)
+        raise BackupFailed(f"{disk} não é o do backup: a pasta de backup sumiu{hint}")
+    if known is not None and found != known:
+        log.warning("backup: marcador %s ausente ou diferente do guardado no banco", marker)
+        raise BackupFailed(f"{disk} não é o do backup: marcador ausente ou diferente{hint}")
+    notes: list[str] = []
+    if not exists:
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.warning("backup: não criou %s: %r", dest_dir, exc)
+            raise BackupFailed(f"{disk} indisponível ({_exc_reason(exc)})") from None
+        notes += _restrict_acl(dest_dir)
+    # sem GUID no banco: adota o marcador da pasta (backup anterior a ele) ou cria um novo
+    guid = str(uuid.uuid4()) if new_volume else (known or found or str(uuid.uuid4()))
+    if found != guid:
+        try:
+            marker.write_text(guid, encoding="ascii")
+        except OSError as exc:
+            log.warning("backup: não gravou o marcador %s: %r", marker, exc)
+            raise BackupFailed(f"{disk} indisponível ({_exc_reason(exc)})") from None
+    return guid, notes
 
 
 # ---------------------------------------------------------------- cópia
@@ -116,19 +263,49 @@ def _is_full(exc: BaseException) -> bool:
     return getattr(exc, "errno", None) == errno.ENOSPC or "full" in str(exc).lower()
 
 
+def _invalid(path: Path) -> str | None:
+    """None se o arquivo é um backup bom; senão o motivo."""
+    try:
+        if path.stat().st_size == 0:
+            return "arquivo vazio"
+        with path.open("rb") as f:
+            if f.read(len(_HEADER)) != _HEADER:
+                return "cabeçalho não é de SQLite"
+        copy = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            check = _quick_check(copy)
+        finally:
+            copy.close()
+    except (OSError, sqlite3.Error) as exc:
+        log.warning("backup: não deu para conferir %s: %r", path, exc)
+        return f"não abriu ({type(exc).__name__})"
+    return None if check == "ok" else f"quick_check: {check}"
+
+
+def _quarantine(path: Path, reason: str, now_utc: datetime) -> str:
+    bad = path.with_name(f"{path.name}.{now_utc:%Y%m%dT%H%M%S}.bad")  # fora do padrão da retenção
+    try:
+        os.replace(path, bad)
+    except OSError as exc:
+        log.warning("backup: não renomeou %s para .bad: %r", path, exc)
+        raise BackupFailed(f"o backup de hoje está inválido ({reason}) e não deu para"
+                           f" separá-lo ({_exc_reason(exc)})") from None
+    log.warning("backup: %s inválido (%s); renomeado para %s e refeito", path, reason, bad.name)
+    return f"o backup de hoje estava inválido ({reason}); foi separado como .bad e refeito"
+
+
 def _copy(src: sqlite3.Connection, dest_dir: Path, day: date) -> Path:
     disk = _disk(dest_dir)
-    if dest_dir.anchor and not Path(dest_dir.anchor).exists():
-        raise BackupFailed(f"{disk} indisponível")
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
         free = _free_bytes(dest_dir)
     except OSError as exc:
-        raise BackupFailed(f"{disk} indisponível ({exc.strerror or type(exc).__name__})") from None
+        log.warning("backup: não leu o espaço livre de %s: %r", dest_dir, exc)
+        raise BackupFailed(f"{disk} indisponível ({_exc_reason(exc)})") from None
     if free < _needed_bytes(src):
         raise BackupFailed(f"{disk} cheio")
     final = dest_dir / backup_name(day)
-    tmp = dest_dir / f".{final.name}.{os.getpid()}.tmp"  # fora do padrão: a retenção não o vê
+    tmp = dest_dir / f".{final.name}.{os.getpid()}.tmp"  # a retenção só o apaga depois de 1 dia
+    before = _last_sync(src)  # antes da cópia: um sync no meio só pode deixar a cópia mais nova
     try:
         copy = sqlite3.connect(tmp)
         try:
@@ -138,13 +315,14 @@ def _copy(src: sqlite3.Connection, dest_dir: Path, day: date) -> Path:
         finally:
             copy.close()
         if check != "ok":
-            raise BackupFailed(f"a cópia não passou no quick_check ({check})")
-        if copied != _last_sync(src):
-            raise BackupFailed("a cópia não confere com o banco (último sync diferente)")
+            raise BackupFailed(_short(f"a cópia não passou no quick_check ({check})"))
+        if before is not None and (copied is None or copied < before):
+            raise BackupFailed("a cópia não confere com o banco (último sync mais antigo)")
         os.replace(tmp, final)
     except (sqlite3.Error, OSError) as exc:
+        log.warning("backup: falha ao copiar para %s: %r", tmp, exc)
         raise BackupFailed(f"{disk} cheio" if _is_full(exc)
-                           else f"erro ao copiar ({type(exc).__name__}: {exc})") from None
+                           else f"erro ao copiar ({_exc_reason(exc)})") from None
     finally:
         try:
             tmp.unlink(missing_ok=True)  # depois do replace já não existe
@@ -155,74 +333,141 @@ def _copy(src: sqlite3.Connection, dest_dir: Path, day: date) -> Path:
 
 # ---------------------------------------------------------------- estado e aviso
 
-def _mark_done(conn: sqlite3.Connection, when: datetime, today: date) -> None:
+def _save(conn: sqlite3.Connection, what: str, write: Callable[[sqlite3.Connection], None]) -> bool:
+    """Grava e faz commit; 1 nova tentativa curta se o banco recusar. Nunca levanta."""
+    for attempt in (1, 2):
+        try:
+            write(conn)
+            conn.commit()
+            return True
+        except sqlite3.Error as exc:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            log.warning("backup: não gravou %s no banco (tentativa %d de 2): %r", what, attempt, exc)
+            if attempt == 1:
+                time.sleep(STATE_RETRY_S)
+    log.error("backup: %s ficou sem gravar no banco; o arquivo de backup não depende disso", what)
+    return False
+
+
+def _mark_done(conn: sqlite3.Connection, when: datetime, today: date, guid: str,
+               note: str | None, force: bool) -> None:
     last = _parse(_get(conn, LAST_KEY))
-    if last is None or last.astimezone(LOCAL_TZ).date() < today:
+    if force or last is None or last.astimezone(LOCAL_TZ).date() < today:
         _set(conn, LAST_KEY, _iso(when))
-    conn.execute("DELETE FROM app_state WHERE key = ?", (ERROR_KEY,))
+    _set(conn, VOLUME_KEY, guid)
+    _delete(conn, ERROR_KEY, WARNED_KEY, STALE_WARNED_KEY)  # nova falha volta a avisar na hora
+    if note:
+        _set(conn, NOTE_KEY, note)
+    else:
+        _delete(conn, NOTE_KEY)
 
 
 def _record_failure(conn: sqlite3.Connection, reason: str, today: date, now_utc: datetime) -> bool:
     """Grava `backup_error`; enfileira o aviso se o último foi há 7 dias ou mais. True se avisou."""
     _set(conn, ERROR_KEY, json.dumps({"at": _iso(now_utc), "day": today.isoformat(),
                                       "reason": reason}, ensure_ascii=False))
-    warned = _parse(_get(conn, WARNED_KEY))
-    if warned is not None and now_utc - warned < WARN_EVERY:
+    if _recent(conn, WARNED_KEY, now_utc) or _recent(conn, STALE_WARNED_KEY, now_utc):
         return False
-    when = _iso(now_utc)
-    text = (f"⚠️ O backup de hoje falhou: {reason}.\n"
-            "O sync e o bot seguem normais. Se continuar falhando, aviso de novo daqui a 7 dias;"
-            " o detalhe aparece em /status.")
-    # texto puro, sem validade: não usa format='html' nem expires_at (o flush ainda não os filtra)
-    conn.execute("INSERT INTO outbox(text, not_before, created_at, urgency, source)"
-                 " VALUES (?, ?, ?, 'immediate', 'sistema')", (text, when, when))
-    _set(conn, WARNED_KEY, when)
+    _outbox(conn, f"⚠️ O backup de hoje falhou: {reason}.\n"
+                  "O sync e o bot seguem normais. Se continuar falhando, aviso de novo daqui a 7"
+                  " dias; o detalhe aparece em /status.", now_utc)
+    _set(conn, WARNED_KEY, _iso(now_utc))
     return True
 
 
-def daily_backup(db_path: Path, dest_dir: Path, today: date, *, now_utc: datetime | None = None,
-                 checkpoint_timeout_ms: int = CHECKPOINT_TIMEOUT_MS) -> BackupResult:
-    """Backup do dia em `dest_dir/fin-AAAA-MM-DD.db`. Nunca levanta por disco ou conferência."""
+def daily_backup(db_path: Path, dest_dir: Path | str, today: date, *,
+                 now_utc: datetime | None = None,
+                 checkpoint_timeout_ms: int = CHECKPOINT_TIMEOUT_MS,
+                 new_volume: bool = False) -> BackupResult:
+    """Backup do dia em `dest_dir/fin-AAAA-MM-DD.db`. Nunca levanta.
+
+    `new_volume=True` (`--novo-disco`) aceita uma pasta/disco novo: esquece o marcador antigo.
+    """
     now_utc = now_utc or datetime.now(timezone.utc)
     dest_dir = Path(dest_dir)
-    final = dest_dir / backup_name(today)
-    conn = connect(db_path)
     try:
-        if final.is_file():  # o segundo sync do dia não copia de novo
-            done = datetime.fromtimestamp(final.stat().st_mtime, timezone.utc)
-            _mark_done(conn, done, today)
-            result = BackupResult("ja_feito", final)
-        else:
-            conn.execute(f"PRAGMA busy_timeout={int(checkpoint_timeout_ms)}")
-            busy = _checkpoint(conn)
-            conn.execute("PRAGMA busy_timeout=5000")
-            try:
-                path = _copy(conn, dest_dir, today)
-            except BackupFailed as exc:
-                warned = _record_failure(conn, str(exc), today, now_utc)
-                conn.commit()
-                return BackupResult("falhou", error=str(exc), checkpoint_busy=busy, warned=warned)
-            _mark_done(conn, now_utc, today)
-            result = BackupResult("ok", path, checkpoint_busy=busy)
-        conn.commit()
+        conn = connect(db_path)
+    except sqlite3.Error as exc:
+        log.error("backup: o banco não abriu: %r", exc)
+        return BackupResult("falhou", error=_short(f"o banco não abriu ({_exc_reason(exc)})"),
+                            state_saved=False)
+    try:
+        return _daily(conn, dest_dir, today, now_utc, checkpoint_timeout_ms, new_volume)
     finally:
         conn.close()
-    result.pruned = prune(dest_dir, today)
+
+
+def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datetime,
+           checkpoint_timeout_ms: int, new_volume: bool) -> BackupResult:
+    result = BackupResult("falhou")
+    try:
+        guid, result.notes = _prepare_dest(conn, dest_dir, new_volume)
+        final = dest_dir / backup_name(today)
+        done_at, status = now_utc, "ok"
+        if final.is_file():  # o segundo sync do dia não copia de novo, se o arquivo está bom
+            bad = _invalid(final)
+            if bad is None:
+                done_at = datetime.fromtimestamp(final.stat().st_mtime, timezone.utc)
+                status = "ja_feito"
+            else:
+                result.notes.append(_quarantine(final, bad, now_utc))
+        if status == "ok":
+            conn.execute(f"PRAGMA busy_timeout={int(checkpoint_timeout_ms)}")
+            result.checkpoint_busy = _checkpoint(conn)
+            conn.execute("PRAGMA busy_timeout=5000")
+            _copy(conn, dest_dir, today)
+    except (BackupFailed, sqlite3.Error, OSError) as exc:
+        if not isinstance(exc, BackupFailed):
+            log.warning("backup: erro inesperado: %r", exc)
+        reason = _short(str(exc) if isinstance(exc, BackupFailed) else _exc_reason(exc))
+        log.warning("backup do dia falhou: %s", reason)
+        warned: list[bool] = []
+        result.error = reason
+        result.state_saved = _save(conn, "backup_error",
+                                   lambda c: warned.append(_record_failure(c, reason, today, now_utc)))
+        result.warned = result.state_saved and bool(warned) and warned[-1]
+        return result
+    result.status, result.path = status, final
+    pruned = prune(dest_dir, today)
+    result.pruned, result.prune_failures = pruned.removed, pruned.failures
+    if pruned.failures:
+        result.notes.append(f"a retenção não conseguiu apagar {pruned.failures} arquivo(s)"
+                            " na pasta de backup")
+    # notas ficam no status até o próximo backup sem nota
+    note = _short("; ".join(result.notes)) if result.notes else None
+    result.state_saved = _save(conn, "last_backup_at", lambda c: _mark_done(
+        c, done_at, today, guid, note, force=status == "ok"))
     return result
 
 
 # ---------------------------------------------------------------- retenção
 
-def prune(dest_dir: Path, today: date) -> list[str]:
+def prune(dest_dir: Path, today: date, now_ts: float | None = None) -> PruneResult:
     """Retenção: os 7 backups mais recentes + o último de cada uma das 4 semanas ISO anteriores
     (o de domingo, quando existe). Só olha arquivos `fin-AAAA-MM-DD.db` com data válida e não
-    futura; o resto da pasta não é tocado. Devolve os nomes apagados."""
+    futura, e apaga temporários `.fin-*.tmp` com mais de 1 dia; o resto da pasta (inclusive
+    `.bad`) não é tocado."""
+    now_ts = time.time() if now_ts is None else now_ts
+    out = PruneResult()
     try:
         entries = list(Path(dest_dir).iterdir())
-    except OSError:
-        return []
+    except OSError as exc:
+        log.warning("backup: retenção não listou %s: %r", dest_dir, exc)
+        out.failures += 1
+        return out
     dated: dict[date, Path] = {}
+    stale_tmp: list[Path] = []
     for p in entries:
+        if _TMP_RE.fullmatch(p.name):
+            try:
+                if p.is_file() and now_ts - p.stat().st_mtime > TMP_MAX_AGE_S:
+                    stale_tmp.append(p)
+            except OSError:
+                out.failures += 1
+            continue
         m = _NAME_RE.fullmatch(p.name)
         if m is None or not p.is_file():
             continue
@@ -237,23 +482,66 @@ def prune(dest_dir: Path, today: date) -> list[str]:
     latest_of_week: dict[tuple[int, int], date] = {}
     for day in days:  # do mais novo para o mais velho: o primeiro de cada semana é o último dela
         latest_of_week.setdefault(day.isocalendar()[:2], day)
-    weekly = [d for d in latest_of_week.values() if d not in keep][:WEEKLY_KEEP]
-    keep.update(weekly)
-    removed = []
-    for day in days:
-        if day in keep:
-            continue
+    keep.update([d for d in latest_of_week.values() if d not in keep][:WEEKLY_KEEP])
+    for p in [dated[d] for d in days if d not in keep] + stale_tmp:
         try:
-            dated[day].unlink()
-        except OSError:
+            p.unlink()
+        except OSError as exc:
+            log.warning("backup: retenção não apagou %s: %r", p, exc)
+            out.failures += 1
             continue
-        removed.append(dated[day].name)
-    return sorted(removed)
+        out.removed.append(p.name)
+    out.removed.sort()
+    return out
+
+
+# ---------------------------------------------------------------- backup parado (vigia)
+
+def _has_data(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM sync_runs)"
+                             " OR EXISTS(SELECT 1 FROM accounts)").fetchone()[0])
+
+
+def stale_reason(conn: sqlite3.Connection, now_utc: datetime) -> str | None:
+    """Motivo do alarme de backup parado (None = em dia, ou banco ainda vazio)."""
+    last = _parse(_get(conn, LAST_KEY))
+    if last is None:
+        return "nenhum backup feito ainda" if _has_data(conn) else None
+    if now_utc - last > STALE_AFTER:
+        return f"o último é de {_local(_iso(last))}, há mais de 48 h"
+    return None
+
+
+def check_stale(conn: sqlite3.Connection, now_utc: datetime) -> bool:
+    """Chamado pelo vigia (roda mesmo se o sync ou o `fin backup` falham ou nem rodam).
+
+    Enfileira "backup parado" no máximo 1 vez a cada 7 dias, e não repete se o aviso de falha
+    do backup saiu nesse período. Banco com dados e nenhum backup: espera 48 h a partir da
+    primeira vez que viu isso (o primeiro backup roda logo depois do vigia). Não faz commit.
+    """
+    reason = stale_reason(conn, now_utc)
+    if reason is None:
+        return False
+    if _get(conn, LAST_KEY) is None:
+        since = _parse(_get(conn, WATCH_KEY))
+        if since is None:
+            _set(conn, WATCH_KEY, _iso(now_utc))
+            return False
+        if now_utc - since < STALE_AFTER:
+            return False
+    if _recent(conn, STALE_WARNED_KEY, now_utc) or _recent(conn, WARNED_KEY, now_utc):
+        return False
+    _outbox(conn, f"⚠️ O backup do banco está parado: {reason}.\n"
+                  "Confira o disco do backup e rode fin backup --diario no PC; o detalhe aparece"
+                  " em /status. Aviso de novo daqui a 7 dias se continuar assim.", now_utc)
+    _set(conn, STALE_WARNED_KEY, _iso(now_utc))
+    return True
 
 
 # ---------------------------------------------------------------- leitura (status)
 
-def backup_status(conn: sqlite3.Connection) -> dict:
+def backup_status(conn: sqlite3.Connection, now_utc: datetime | None = None) -> dict:
+    now_utc = now_utc or datetime.now(timezone.utc)
     raw = _get(conn, ERROR_KEY)
     try:
         error = json.loads(raw) if raw else None
@@ -261,23 +549,24 @@ def backup_status(conn: sqlite3.Connection) -> dict:
         error = None
     if raw and not isinstance(error, dict):
         error = {"reason": raw}
-    return {"last_backup_at": _get(conn, LAST_KEY), "error": error}
+    return {"last_backup_at": _get(conn, LAST_KEY), "error": error,
+            "stale": stale_reason(conn, now_utc), "note": _get(conn, NOTE_KEY)}
 
 
 def _local(iso: str | None) -> str:
     dt = _parse(iso)
     if dt is None:
         return iso or "-"
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(LOCAL_TZ).strftime("%d/%m/%Y %H:%M")
 
 
-def describe(conn: sqlite3.Connection) -> list[str]:
-    """Linhas em texto puro para `fin status` e /status."""
-    st = backup_status(conn)
+def describe(conn: sqlite3.Connection, now_utc: datetime | None = None) -> list[str]:
+    """Linhas em texto puro para `fin status` e /status: a 1ª é informativa, as outras avisos."""
+    st = backup_status(conn, now_utc)
     last = st["last_backup_at"]
     lines = [f"Último backup: {_local(last)}" if last else "Último backup: nenhum ainda"]
+    if st["stale"]:
+        lines.append(f"Backup parado: {st['stale']}")
     if st["error"]:
         err = st["error"]
         try:
@@ -285,4 +574,6 @@ def describe(conn: sqlite3.Connection) -> list[str]:
         except (KeyError, TypeError, ValueError):
             when = _local(err.get("at"))
         lines.append(f"O backup de {when} falhou: {err.get('reason', '?')}")
+    if st["note"]:
+        lines.append(f"Nota do backup: {st['note']}")
     return lines

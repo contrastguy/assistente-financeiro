@@ -157,10 +157,22 @@ def sync(json_out: JsonOpt = False) -> None:
 @app.command()
 def vigia(json_out: JsonOpt = False) -> None:
     """Roda o Vigia: detecta o que é novo e enfileira os avisos (não envia nada)."""
+    from fin.ops.backup import check_stale
     from fin.vigia.runner import run_vigia
     with _errors(), _open(load_db_path()) as conn:
-        report = run_vigia(conn, _now_utc())
+        now = _now_utc()
+        report = run_vigia(conn, now)
         conn.commit()
+        # backup parado: o vigia roda mesmo quando `fin backup` não roda ou falha antes
+        try:
+            stale_warned = check_stale(conn, now)
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            stale_warned = False
+            typer.echo(f"AVISO não deu para conferir o backup: {type(exc).__name__}", err=True)
+    if stale_warned and not json_out:
+        typer.echo("AVISO backup parado há mais de 48 h: aviso enfileirado.")
     if json_out:
         _print_json(asdict(report))
     elif report.baseline:
@@ -456,15 +468,18 @@ def telegram_chat_id() -> None:
 @app.command()
 def status(json_out: JsonOpt = False) -> None:
     """Saúde de cada conexão, validade do consentimento e último sync bem-sucedido."""
-    from fin.ops.backup import describe
+    from fin.ops.backup import backup_status, describe
     with _errors(), _open(load_db_path()) as conn:
         rows = queries.status(conn)
         active = {r[0] for r in conn.execute("SELECT id FROM items WHERE active=1")}
         warnings = queries.renewal_warnings(conn, _today())
-        backup_lines = describe(conn)
+        now = _now_utc()
+        backup_lines = describe(conn, now)
+        backup_state = backup_status(conn, now)
     for r in rows:
         r["active"] = r["item_id"] in active
         r["renewal_warnings"] = [w for w in warnings if w["item_id"] == r["item_id"]]
+        r["backup"] = backup_state  # aditivo: o JSON continua uma lista de conexões
     if json_out:
         _print_json(rows)
     else:
@@ -492,23 +507,32 @@ def backup(
     diario: Annotated[bool, typer.Option(
         "--diario", help="Faz o backup do dia, se ainda não foi feito (é o que o run-sync faz).")] = False,
     destino: Annotated[Path | None, typer.Option(
-        "--destino", help="Pasta dos backups (padrão: FIN_BACKUP_DIR ou E:\\Backups\\fin).")] = None,
+        "--destino", help="Pasta dos backups, caminho absoluto (padrão: FIN_BACKUP_DIR ou"
+                          " E:\\Backups\\fin).")] = None,
+    novo_disco: Annotated[bool, typer.Option(
+        "--novo-disco", help="Com --diario: aceita disco/pasta nova (troca o marcador do backup).")] = False,
     json_out: JsonOpt = False,
 ) -> None:
     """Backup do banco pela API do SQLite, 1 por dia, retenção 7 diários + 4 semanais.
 
-    Sem `--diario` só mostra o último backup. Disco ausente ou cheio não é erro do comando (sai
-    com 0): fica em `backup_error`, aparece no `fin status` e vira no máximo 1 aviso por semana.
+    Sem `--diario` só mostra o último backup. Disco ausente, cheio ou trocado não é erro do
+    comando (sai com 0): fica em `backup_error`, aparece no `fin status` e vira no máximo 1
+    aviso por semana. RPO de até ~24 h (1 cópia por dia).
     """
     from fin.ops import backup as ops
     with _errors():
+        if destino is not None and not destino.is_absolute():
+            raise ValueError("--destino tem de ser um caminho absoluto (ex.: E:\\Backups\\fin)")
+        if novo_disco and not diario:
+            raise ValueError("--novo-disco só vale junto com --diario")
         db_path = load_db_path()
         dest = destino or load_backup_dir()
         with _open(db_path):  # migra antes, como os outros comandos
             pass
-        result = ops.daily_backup(db_path, dest, _today(), now_utc=_now_utc()) if diario else None
+        result = (ops.daily_backup(db_path, dest, _today(), now_utc=_now_utc(), new_volume=novo_disco)
+                  if diario else None)
         with _open(db_path) as conn:
-            lines = ops.describe(conn)
+            lines = ops.describe(conn, _now_utc())
     if json_out:
         data: dict[str, Any] = {"destino": str(dest), "estado": lines}
         if result is not None:
@@ -525,7 +549,11 @@ def backup(
         aviso = "aviso enfileirado" if result.warned else "já avisado nesta semana"
         typer.echo(f"AVISO o backup de hoje falhou: {result.error} ({aviso}; o sync não é afetado)")
     if result is not None and result.pruned:
-        typer.echo(f"Retenção: {len(result.pruned)} backup(s) antigo(s) apagado(s).")
+        typer.echo(f"Retenção: {len(result.pruned)} arquivo(s) antigo(s) apagado(s).")
+    for note in result.notes if result is not None else []:
+        typer.echo(f"Nota: {note}")
+    if result is not None and not result.state_saved:
+        typer.echo("AVISO o estado do backup não foi gravado no banco (travado); detalhe no log.")
     for line in lines:
         typer.echo(line)
 
