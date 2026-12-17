@@ -9,28 +9,36 @@ ALPHAVANTAGE_API_KEY_FILE com o caminho de um arquivo que contém só a chave. A
 para log, mensagem de erro nem para o subprocesso do claude (ver claude_cli._SECRET_PREFIXES).
 
 Por ativo são 2 chamadas: TIME_SERIES_DAILY compact (últimos 100 pregões; o `full` é pago) e
-TIME_SERIES_WEEKLY (histórico longo, grátis). Resultado fica em cache na memória por algumas horas.
+TIME_SERIES_WEEKLY (histórico longo, grátis). Cota, intervalo entre chamadas e cache ficam no BANCO
+(`market/quota.py`, tabelas `api_quota` e `api_cache`): bot e `fin ativo` dividem tudo, e reiniciar
+não zera a cota. Nenhuma trava ou transação fica presa durante o HTTP ou a espera.
 Preços SEM ajuste de proventos: o retorno é só de preço (sem dividendos/JCP).
 """
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
-import threading
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from fin.market import quota
+
+log = logging.getLogger(__name__)
+
 URL = "https://www.alphavantage.co/query"
-DAILY_LIMIT = 22          # a chave grátis dá 25/dia; sobra margem para testes manuais
-MIN_INTERVAL = 1.5        # segundos entre chamadas (limite de 1/s da chave grátis)
-BURST_WAIT = 2.5          # espera antes de repetir quando a API reclama de rajada
-CACHE_TTL = timedelta(hours=6)
+DAILY_TTL = timedelta(hours=6)       # série diária (cotação do dia)
+WEEKLY_TTL_US = timedelta(days=7)    # série semanal de ativo dos EUA (CFO); B3 fica em 6 h
+CACHE_KEEP = timedelta(days=30)      # linha de cache mais velha que isso é apagada
+MAX_WAIT_S = 10.0                    # espera total pelo intervalo antes de desistir
 MAX_TICKERS = 3
+LIMIT_TEXT = "limite diário da fonte atingido, volto amanhã"
 _B3 = re.compile(r"^[A-Z]{4}\d{1,2}[A-Z]?$")          # PETR4, BOVA11, TAEE11, KNRI11, SANB3F
 _ANY = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")    # AAPL, BRK-B, IVV, PETR4.SAO
 
@@ -47,10 +55,6 @@ class NoKey(MarketDataError):
 
 class LimitReached(MarketDataError):
     pass
-
-
-class Burst(MarketDataError):
-    """Mais de 1 chamada por segundo: vale esperar e repetir uma vez."""
 
 
 @dataclass(frozen=True)
@@ -133,7 +137,10 @@ def _series(payload: dict, key: str) -> list[Bar]:
 
 
 def parse(raw: bytes, key: str) -> list[Bar]:
-    """Série ordenada (antiga -> nova). LimitReached/MarketDataError nas respostas de erro."""
+    """Série ordenada (antiga -> nova). LimitReached/MarketDataError nas respostas de erro.
+
+    Qualquer `Note` ou `Information` (aviso de limite por dia, de rajada ou de plano) vale como
+    cota esgotada, mesmo que venha junto com preços: o dado não é confiável e não entra no cache."""
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -142,12 +149,9 @@ def parse(raw: bytes, key: str) -> list[Bar]:
         raise MarketDataError("resposta da Alpha Vantage ilegível")
     if "Error Message" in payload:
         raise MarketDataError("ticker não encontrado na Alpha Vantage")
+    if "Note" in payload or "Information" in payload:
+        raise LimitReached(LIMIT_TEXT)
     bars = _series(payload, key)
-    if not bars and ("Note" in payload or "Information" in payload):
-        note = str(payload.get("Note") or payload.get("Information")).lower()
-        if "per second" in note or "burst" in note:
-            raise Burst("muitas consultas seguidas na Alpha Vantage")
-        raise LimitReached("limite diário da Alpha Vantage atingido (25 consultas/dia na chave grátis)")
     if not bars:
         raise MarketDataError("a Alpha Vantage não devolveu preços para esse ticker")
     return bars
@@ -202,66 +206,148 @@ def compute(ticker: str, symbol: str, daily: list[Bar], weekly: list[Bar]) -> As
                       last.close, change_1d, returns, vol, mdd, hi, lo, sma, len(weekly))
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
 class Client:
-    """Busca com cache, intervalo mínimo e teto diário. Seguro para várias threads."""
+    """Busca com cache, intervalo e cota no banco (`market/quota.py`). Sem contador em memória:
+    dois `Client` no mesmo banco dividem cota, intervalo e cache, e um `Client` novo (reinício)
+    não zera nada. Não segura trava nem transação durante o HTTP ou a espera do intervalo.
+    Um `Client` por conexão; a conexão é do chamador (bot, `fin ativo`)."""
 
-    def __init__(self, key: str | None, http: Http = httpx_get,
-                 clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep,
-                 now: Callable[[], datetime] = datetime.now,
-                 daily_limit: int = DAILY_LIMIT):
-        self._key, self._http, self._clock, self._sleep, self._now = key, http, clock, sleep, now
-        self._limit = daily_limit
-        self._cache: dict[str, tuple[datetime, AssetStats]] = {}
-        self._calls: dict[str, int] = {}
-        self._last = -math.inf
-        self._lock = threading.Lock()
+    def __init__(self, key: str | None, http: Http, conn: sqlite3.Connection, bucket: str, *,
+                 now: Callable[[], datetime] = _utcnow,
+                 sleep: Callable[[float], None] = time.sleep):
+        if bucket not in quota.BUCKET_LIMITS:
+            raise ValueError(f"bucket de cota inválido: {bucket}")
+        self._key, self._http, self._conn, self._bucket = key, http, conn, bucket
+        self._now, self._sleep = now, sleep
 
-    def _get(self, function: str, symbol: str, extra: Mapping[str, str] = {}) -> bytes:
-        today = self._now().date().isoformat()
-        if self._calls.get(today, 0) >= self._limit:
-            raise LimitReached("cheguei ao limite de consultas de bolsa de hoje; tente amanhã")
-        wait = MIN_INTERVAL - (self._clock() - self._last)
-        if wait > 0:
-            self._sleep(wait)
-        self._calls = {today: self._calls.get(today, 0) + 1}
-        self._last = self._clock()
-        return self._http({"function": function, "symbol": symbol, **extra, "apikey": self._key})
+    def _utc(self) -> datetime:
+        now = self._now()
+        return now if now.tzinfo else now.replace(tzinfo=UTC)   # sem fuso = UTC
 
-    def _fetch(self, function: str, symbol: str, key: str,
-               extra: Mapping[str, str] = {}) -> list[Bar]:
+    def _log(self, function: str, symbol: str, status: str) -> None:
+        # nunca a chave nem a URL: só função, ticker, bucket e status
+        log.info("alphavantage %s %s bucket=%s status=%s", function, symbol, self._bucket, status)
+
+    @staticmethod
+    def _cache_key(function: str, symbol: str) -> str:
+        return f"{function}:{symbol}"
+
+    @staticmethod
+    def _ttl(function: str, symbol: str) -> timedelta:
+        if function == "TIME_SERIES_WEEKLY" and not symbol.endswith(".SAO"):
+            return WEEKLY_TTL_US
+        return DAILY_TTL
+
+    def _cached(self, function: str, symbol: str) -> list[Bar] | None:
         try:
-            return parse(self._get(function, symbol, extra), key)
-        except Burst:
-            self._sleep(BURST_WAIT)
+            row = self._conn.execute(
+                "SELECT fetched_at, body_json FROM api_cache WHERE provider = ? AND cache_key = ?",
+                (quota.PROVIDER, self._cache_key(function, symbol))).fetchone()
+        except sqlite3.Error as err:
+            log.warning("cache da Alpha Vantage ilegível (%s)", type(err).__name__)
+            return None
+        if row is None:
+            return None
+        try:
+            age = self._utc() - datetime.fromisoformat(row[0])
+            if not timedelta(0) <= age < self._ttl(function, symbol):
+                return None
+            bars = [Bar(str(d), float(c)) for d, c in json.loads(row[1])["bars"]]
+        except (TypeError, ValueError, KeyError):
+            return None   # linha estranha: busca de novo (e sobrescreve)
+        return bars or None
+
+    def _store(self, function: str, symbol: str, bars: list[Bar]) -> None:
+        """Só a série já validada (data, fechamento): nunca a resposta crua, a URL nem a chave."""
+        now = self._utc()
+        body = json.dumps({"bars": [[b.date, b.close] for b in bars]}, separators=(",", ":"))
+        try:
+            quota._begin(self._conn)
+            self._conn.execute(
+                "INSERT INTO api_cache(provider, cache_key, fetched_at, body_json) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(provider, cache_key) DO UPDATE SET fetched_at = excluded.fetched_at,"
+                " body_json = excluded.body_json",
+                (quota.PROVIDER, self._cache_key(function, symbol), quota._iso(now), body))
+            self._conn.execute("DELETE FROM api_cache WHERE provider = ? AND fetched_at < ?",
+                               (quota.PROVIDER, quota._iso(now - CACHE_KEEP)))
+            self._conn.commit()
+        except sqlite3.Error as err:   # cache é melhor esforço: o dado já está em mãos
+            self._conn.rollback()
+            log.warning("não gravei o cache da Alpha Vantage (%s)", type(err).__name__)
+
+    def _slot(self, function: str, symbol: str) -> None:
+        """Espera o intervalo (fora do banco, sem trava) e reserva a cota. Levanta se não há cota."""
+        waited = 0.0
+        while True:
             try:
-                return parse(self._get(function, symbol, extra), key)
-            except Burst:
-                raise MarketDataError("a Alpha Vantage pediu para esperar; tente em 1 minuto") from None
+                slot = quota.acquire(self._conn, self._bucket, self._utc())
+            except sqlite3.Error as err:
+                self._log(function, symbol, "banco")
+                log.warning("reserva de cota falhou (%s)", type(err).__name__)
+                raise MarketDataError("o banco do bot estava ocupado; tente de novo em instantes") from None
+            if slot.granted:
+                return
+            if slot.reason == "intervalo" and waited < MAX_WAIT_S:
+                self._sleep(slot.wait_s)
+                waited += slot.wait_s
+                continue
+            self._log(function, symbol, slot.reason)
+            if slot.reason in ("cota", "esgotado"):
+                raise LimitReached(LIMIT_TEXT)
+            raise MarketDataError("muitas consultas seguidas na Alpha Vantage; tente em 1 minuto")
+
+    def _exhaust(self) -> None:
+        now = self._utc()
+        try:
+            quota.mark_exhausted(self._conn, quota.local_day(now), now)
+        except sqlite3.Error as err:
+            log.warning("não gravei o dia esgotado da Alpha Vantage (%s)", type(err).__name__)
+
+    def _fetch(self, function: str, symbol: str, series_key: str,
+               extra: Mapping[str, str] = {}) -> list[Bar]:
+        hit = self._cached(function, symbol)
+        if hit is not None:
+            self._log(function, symbol, "cache")
+            return hit
+        self._slot(function, symbol)
+        try:
+            raw = self._http({"function": function, "symbol": symbol, **extra, "apikey": self._key})
+        except MarketDataError:
+            self._log(function, symbol, "falhou")
+            raise
+        except Exception as err:   # a mensagem pode trazer a URL, e a URL traz a chave
+            self._log(function, symbol, "falhou")
+            log.warning("Alpha Vantage: erro %s no HTTP", type(err).__name__)
+            raise MarketDataError("a Alpha Vantage não respondeu") from None
+        try:
+            bars = parse(raw, series_key)
+        except LimitReached:
+            self._exhaust()
+            self._log(function, symbol, "esgotado")
+            raise
+        except MarketDataError:
+            self._log(function, symbol, "erro")
+            raise
+        self._store(function, symbol, bars)
+        self._log(function, symbol, "ok")
+        return bars
 
     def stats(self, ticker: str, symbol: str) -> AssetStats:
         if not self._key:
             raise NoKey("a chave da Alpha Vantage não está configurada no bot")
-        with self._lock:
-            hit = self._cache.get(symbol)
-            if hit and self._now() - hit[0] < CACHE_TTL:
-                return hit[1]
-            daily = self._fetch("TIME_SERIES_DAILY", symbol, "Time Series (Daily)",
-                                {"outputsize": "compact"})
-            weekly = self._fetch("TIME_SERIES_WEEKLY", symbol, "Weekly Time Series")
-            result = compute(ticker, symbol, daily, weekly)
-            self._cache[symbol] = (self._now(), result)
-            return result
+        daily = self._fetch("TIME_SERIES_DAILY", symbol, "Time Series (Daily)",
+                            {"outputsize": "compact"})
+        weekly = self._fetch("TIME_SERIES_WEEKLY", symbol, "Weekly Time Series")
+        return compute(ticker, symbol, daily, weekly)
 
 
-_default: Client | None = None
-
-
-def default_client() -> Client:
-    global _default
-    if _default is None:
-        _default = Client(load_key())
-    return _default
+def default_client(conn: sqlite3.Connection, bucket: str) -> Client:
+    """Cliente com a chave do ambiente e o HTTP de verdade. Estado só no banco (`conn`)."""
+    return Client(load_key(), httpx_get, conn, bucket)
 
 
 def _num(v: float, currency: str) -> str:
@@ -304,9 +390,8 @@ def render(stats: list[AssetStats], errors: list[str]) -> tuple[str, str]:
     return body, premises
 
 
-def collect(tickers: list[str], client: Client | None = None) -> tuple[list[AssetStats], list[str]]:
+def collect(tickers: list[str], client: Client) -> tuple[list[AssetStats], list[str]]:
     """Busca cada ticker: (estatísticas, mensagens de erro já em português)."""
-    client = client or default_client()
     stats: list[AssetStats] = []
     errors: list[str] = []
     for raw in tickers:
@@ -324,5 +409,5 @@ def collect(tickers: list[str], client: Client | None = None) -> tuple[list[Asse
     return stats, errors
 
 
-def analyze(tickers: list[str], client: Client | None = None) -> tuple[str, str]:
+def analyze(tickers: list[str], client: Client) -> tuple[str, str]:
     return render(*collect(tickers, client))

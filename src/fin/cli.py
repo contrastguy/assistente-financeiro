@@ -268,7 +268,8 @@ def ativo(
     if not 1 <= len(tickers) <= av.MAX_TICKERS:
         typer.echo(f"Erro: informe de 1 a {av.MAX_TICKERS} tickers.", err=True)
         raise typer.Exit(1)
-    body, premises = av.analyze(tickers)
+    with _errors(), _open(load_db_path()) as conn:   # cota e cache no banco, os mesmos do bot
+        body, premises = av.analyze(tickers, av.default_client(conn, "user"))
     typer.echo(body + (f"\n\n{premises}" if premises else ""))
 
 

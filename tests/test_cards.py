@@ -6,7 +6,7 @@ from fin.calc import requests as rq
 from fin.market import alphavantage as av
 from fin.telegram import cards, view
 from tests.factories import add_account, add_bill, add_item, add_tx
-from tests.test_market_alphavantage import FakeHttp, client
+from tests.test_market_alphavantage import FakeHttp, client, use_fake_http
 
 TODAY = date(2026, 11, 10)
 
@@ -86,8 +86,8 @@ def test_cartoes_shows_state_per_card_and_merchants_in_details(conn):
     assert "cartão 1 · 1234" in card.text and "NETFLIX" in card.details
 
 
-def test_ativos_card_is_short_and_has_chart_and_source_note():
-    stats, errors = av.collect(["PETR4", "IVV"], client(FakeHttp()))
+def test_ativos_card_is_short_and_has_chart_and_source_note(conn):
+    stats, errors = av.collect(["PETR4", "IVV"], client(FakeHttp(), conn))
     card = cards.ativos(stats, errors)
     plain = _plain(card.text)
     assert "PETR4" in plain and "IVV" in plain and "Alpha Vantage" in plain
@@ -97,13 +97,13 @@ def test_ativos_card_is_short_and_has_chart_and_source_note():
     assert only_error.chart is None and "limite" in only_error.text
 
 
-def test_collect_returns_stats_and_errors_without_raising():
-    stats, errors = av.collect(["PETR4", "não é ticker!"], client(FakeHttp()))
+def test_collect_returns_stats_and_errors_without_raising(conn):
+    stats, errors = av.collect(["PETR4", "não é ticker!"], client(FakeHttp(), conn))
     assert [s.ticker for s in stats] == ["PETR4"] and len(errors) == 1
 
 
 def test_calc_ativo_returns_card_caption_and_chart(conn, monkeypatch):
-    monkeypatch.setattr(av, "_default", client(FakeHttp()))
+    use_fake_http(monkeypatch, FakeHttp())
     res = rq.run(conn, rq.CalcRequest("ativo", {"tickers": ["BOVA11"]}), date(2026, 12, 15))
     assert res.card and res.card.startswith("<b>") and res.caption and res.chart[:4] == b"\x89PNG"
     assert "BOVA11 (BRL)" in res.body  # texto cheio continua indo para a IA

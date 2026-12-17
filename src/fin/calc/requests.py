@@ -151,7 +151,7 @@ def _monthly_category_cost(conn: sqlite3.Connection, today: date,
 def run(conn: sqlite3.Connection, req: CalcRequest, today: date) -> CalcResult:
     """Executa o cálculo pedido. Faltou dado de mercado -> texto que diz o que fazer."""
     if req.kind == "ativo":  # não depende do cache diário: busca sob demanda na Alpha Vantage
-        stats, errors = av.collect(req.params["tickers"])
+        stats, errors = av.collect(req.params["tickers"], av.default_client(conn, "user"))
         body, premises = av.render(stats, errors)
         from fin.telegram import cards  # texto do usuário (a IA lê só o `body`)
         card = cards.ativos(stats, errors)
