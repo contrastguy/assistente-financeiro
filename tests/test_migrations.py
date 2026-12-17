@@ -97,8 +97,33 @@ def test_outbox_gains_source_format_expiry_and_new_tables_exist(tmp_path):
     migrate(conn)
     assert {"source", "format", "expires_at"} <= outbox_columns(conn)
     row = conn.execute("SELECT source, format, expires_at, urgency FROM outbox").fetchone()
-    assert tuple(row) == (None, "html", None, "immediate")
+    assert tuple(row) == (None, "text", None, "immediate")  # linha antiga é texto puro
     assert NEW_TABLES <= tables(conn)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE outbox SET format = 'markdown'")
+
+
+def test_current_writers_are_plain_text_and_html_must_be_explicit(conn):
+    """Os escritores de antes da E9 não sabem da coluna: caem no padrão 'text'. HTML só com
+    format='html' gravado por quem escreve."""
+    from datetime import datetime, timezone
+
+    from fin.telegram.delivery import build_digest
+    from fin.vigia.config import VigiaConfig
+    from fin.vigia.rules import Candidate
+    from fin.vigia.runner import VigiaReport, _process_new
+
+    day = datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc)
+    c = Candidate("k:a & b", "r", "t:a", "immediate", "a & b < c", silenceable=False)
+    _process_new(conn, c, day, VigiaConfig(), VigiaReport(False, 0, 0, 0, 0))
+    conn.execute("INSERT INTO alerts(key, rule, target, urgency, text, status, silenceable,"
+                 " created_at) VALUES ('d', 'r', 'd', 'digest', 'item', 'pending_digest', 0, ?)",
+                 (day.isoformat(),))
+    build_digest(conn, datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc), VigiaConfig())
+    assert [r[0] for r in conn.execute("SELECT format FROM outbox ORDER BY id")] == ["text", "text"]
+    conn.execute("INSERT INTO outbox(text, not_before, created_at, format)"
+                 " VALUES ('<b>x</b>', 'a', 'b', 'html')")
+    assert conn.execute("SELECT format FROM outbox ORDER BY id DESC").fetchone()[0] == "html"
 
 
 def test_new_tables_constraints(tmp_path):

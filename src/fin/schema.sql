@@ -176,9 +176,13 @@ CREATE TABLE IF NOT EXISTS outbox (
     -- 'urgent' sai até no horário de silêncio; o resto espera (banco antigo: db._add_outbox_urgency)
     urgency TEXT NOT NULL DEFAULT 'immediate' CHECK (urgency IN ('urgent','immediate','digest')),
     -- E9.0 (banco antigo: db._m2): quem mandou ('vigia', 'fechamento', 'agent:<slug>', 'sistema'),
-    -- formato do texto e validade (linha vencida não sai)
+    -- formato do texto e validade.
+    -- format: os escritores de antes da E9 gravam texto puro, então o padrão é 'text' (vale para
+    -- as linhas antigas). Quem gravar HTML tem de mandar format='html' explicitamente.
+    -- expires_at: ainda NÃO é filtrado no flush (telegram/delivery.py); entra junto com o
+    -- primeiro escritor que preencher a coluna.
     source TEXT,
-    format TEXT NOT NULL DEFAULT 'html',
+    format TEXT NOT NULL DEFAULT 'text' CHECK (format IN ('text','html')),
     expires_at TEXT
 ) STRICT;
 

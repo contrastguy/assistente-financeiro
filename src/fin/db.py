@@ -126,7 +126,8 @@ def _rebuild_proposals(conn: sqlite3.Connection) -> None:
 
 _E9_0_TABLES = ("account_snapshots", "api_quota", "api_cache", "message_details")
 _E9_0_OUTBOX = (("source", "TEXT"),
-                ("format", "TEXT NOT NULL DEFAULT 'html'"),
+                # padrão 'text': as linhas antigas e os escritores de hoje são texto puro
+                ("format", "TEXT NOT NULL DEFAULT 'text' CHECK (format IN ('text','html'))"),
                 ("expires_at", "TEXT"))
 
 
