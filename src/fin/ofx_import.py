@@ -23,7 +23,7 @@ import hashlib
 import io
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,7 +31,7 @@ from ofxtools.Parser import OFXTree
 
 from fin.normalize import LOCAL_TZ, to_cents
 from fin.reconcile import reconcile
-from fin.sync_accounts import save_account_snapshot
+from fin.sync_accounts import describe_capture, save_account_snapshot
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,10 @@ class ImportReport:
     inserted: int
     skipped: int
     duplicates: int
+    # o que aconteceu com o saldo do arquivo (LEDGERBAL): 'gravado' | 'substituido' | 'igual' |
+    # 'ignorado' | 'sem_saldo', e a explicação para mostrar ao usuário (nunca silencioso)
+    balance: str | None = field(default=None, compare=False)
+    balance_note: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -50,26 +54,47 @@ class Statement:
     balance_date: str | None = None  # LEDGERBAL/DTASOF (AAAA-MM-DD local), data do saldo
     balance_at: str | None = None    # instante do saldo em UTC ISO; só a data (AAAA-MM-DD) = hora
                                      # não informada no arquivo
+    balance_warning: str | None = None  # por que o saldo do arquivo não pode virar foto
 
 
+# AAAAMMDD[HHMM[SS][.XXX]][ [±H[.MM][:NOME]] ]; HHMM sem segundos aparece em alguns bancos.
 _DTASOF_RE = re.compile(
-    r"(\d{8})(?:(\d{6})(?:\.\d+)?)?\s*(?:\[\s*([+-]?\d{1,2}(?:\.\d+)?)(?::[^\]]*)?\])?")
+    r"(\d{8})(?:(\d{4}|\d{6})(?:\.\d{1,6})?)?\s*(?:\[\s*([+-]?\d{1,2}(?:\.\d+)?)\s*(?::[^\]]*)?\])?")
+_DTASOF_SHAPE = "use AAAAMMDD[HHMMSS][[fuso]]"
 
 
-def _asof(raw: str) -> tuple[str, str] | None:
+def _asof(raw: str) -> tuple[str, str]:
     """(data local, instante) de um DTASOF. Com fuso explícito ([-3:BRT], [0:GMT]), converte
     para America/Sao_Paulo antes de tirar a data. Sem fuso, a hora é local, como em DTPOSTED.
-    Só data, ou meia-noite exata, não diz a hora do saldo (00:00 pode ser 'início' ou 'fim' do
-    dia, depende do banco): fica a data escrita e o instante vira só essa data."""
+    Só data não diz a hora do saldo: fica a data escrita e o instante vira só essa data. Meia-noite
+    exata no fuso local (ou sem fuso) também: 00:00 pode ser 'início' ou 'fim' do dia, depende do
+    banco. Meia-noite em outro fuso é um instante de verdade e é convertida (00:00 GMT = 21:00 do
+    dia anterior em SP).
+    ValueError, com o motivo e sem o conteúdo do campo, para formato não suportado."""
     m = _DTASOF_RE.fullmatch(raw.strip())
     if not m:
-        return None
-    day = datetime.strptime(m[1], "%Y%m%d")
-    if not m[2] or m[2] == "000000":
+        raise ValueError(f"data/hora do saldo (DTASOF) em formato não suportado ({_DTASOF_SHAPE})")
+    try:
+        day = datetime.strptime(m[1], "%Y%m%d")
+    except ValueError:
+        raise ValueError("data do saldo (DTASOF) inválida") from None
+    tz = None
+    if m[3] is not None:
+        hours = float(m[3])
+        if not -12 <= hours <= 14:
+            raise ValueError("fuso do saldo (DTASOF) fora do intervalo -12 a +14")
+        tz = timezone(timedelta(hours=hours))
+    clock = m[2] + "00" if m[2] and len(m[2]) == 4 else m[2]
+    if not clock:
         return day.date().isoformat(), day.date().isoformat()
-    naive = datetime.strptime(m[1] + m[2], "%Y%m%d%H%M%S")
-    tz = timezone(timedelta(hours=float(m[3]))) if m[3] else LOCAL_TZ
-    at = naive.replace(tzinfo=tz)
+    try:
+        naive = datetime.strptime(m[1] + clock, "%Y%m%d%H%M%S")
+    except ValueError:
+        raise ValueError("hora do saldo (DTASOF) inválida") from None
+    local_offset = naive.replace(tzinfo=LOCAL_TZ).utcoffset()
+    if clock == "000000" and (tz is None or tz.utcoffset(None) == local_offset):
+        return day.date().isoformat(), day.date().isoformat()
+    at = naive.replace(tzinfo=tz or LOCAL_TZ)
     return (at.astimezone(LOCAL_TZ).date().isoformat(),
             at.astimezone(timezone.utc).isoformat(timespec="seconds"))
 
@@ -129,24 +154,29 @@ def parse_statement(raw: bytes, name: str = "arquivo.ofx") -> Statement:
         out.append((_text(st, "FITID"), day, cents, desc))
     if root.find(".//BANKTRANLIST") is None and not stmts:
         raise ValueError(f"Arquivo OFX sem lista de transações: {name}")
-    bal = None
-    bal_text = _text(root, ".//LEDGERBAL/BALAMT") if root.find(".//LEDGERBAL/BALAMT") is not None else None
-    if bal_text:
-        try:
-            bal = to_cents(bal_text.replace(",", "."))
-        except Exception:
-            bal = None
-    bal_date = bal_at = None
-    raw_asof = _text(root, ".//LEDGERBAL/DTASOF") if root.find(".//LEDGERBAL/DTASOF") is not None else None
-    if bal is not None and raw_asof:
-        try:
-            bal_date, bal_at = _asof(raw_asof) or (None, None)
-        except ValueError:
-            bal_date = bal_at = None
+    bal = bal_date = bal_at = warning = None
+    ledger = root.find(".//LEDGERBAL")
+    if ledger is not None:
+        bal_text = _text(ledger, "BALAMT")
+        if not bal_text:
+            warning = "o saldo do extrato (LEDGERBAL) veio sem valor (BALAMT)"
+        else:
+            try:
+                bal = to_cents(bal_text.replace(",", "."))
+            except Exception:
+                warning = "o valor do saldo do extrato (BALAMT) é ilegível"
+        raw_asof = _text(ledger, "DTASOF")
+        if bal is not None and not raw_asof:
+            warning = "o saldo do extrato veio sem data (DTASOF)"
+        elif bal is not None:
+            try:
+                bal_date, bal_at = _asof(raw_asof)
+            except ValueError as exc:
+                warning = str(exc)
     card = root.find(".//CCSTMTRS") is not None
     source = root.find(".//CCACCTFROM" if card else ".//BANKACCTFROM")
     return Statement(out, bal, _text(source, "ACCTID") if source is not None else None, card,
-                     bal_date, bal_at)
+                     bal_date, bal_at, warning)
 
 
 def _external_ids(account_id: int, txs) -> list[str]:
@@ -224,12 +254,7 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
         else:
             skipped += 1
 
-    # E9.0: saldo do extrato vira foto do dia dele (sem LEDGERBAL com data, sem foto). Fatura de
-    # cartão (CCSTMTRS) não vira foto: o sinal do LEDGERBAL de cartão varia por banco e o valor é
-    # dívida, não saldo de conta. captured_at = instante do DTASOF (ou só a data, se sem hora).
-    if statement.balance_cents is not None and statement.balance_date and not statement.card:
-        save_account_snapshot(conn, account_id, statement.balance_date, statement.balance_cents,
-                              statement.balance_at or statement.balance_date, "ofx")
+    balance, balance_note = _save_balance(conn, statement, account_id)
     reconcile(conn, account_id)
     duplicates = 0
     if new_ids:
@@ -238,4 +263,33 @@ def import_statement(conn: sqlite3.Connection, statement: Statement,
             f"SELECT count(*) FROM transactions WHERE duplicate_of IS NOT NULL AND id IN ({marks})",
             new_ids,
         ).fetchone()[0]
-    return ImportReport(inserted, skipped, duplicates)
+    return ImportReport(inserted, skipped, duplicates, balance, balance_note)
+
+
+def _save_balance(conn: sqlite3.Connection, statement: Statement,
+                  account_id: int) -> tuple[str, str | None]:
+    """E9.0: saldo do extrato vira foto do dia dele. Fatura de cartão (CCSTMTRS) não vira foto: o
+    sinal do LEDGERBAL de cartão varia por banco e o valor é dívida, não saldo de conta.
+    captured_at = instante do DTASOF (ou só a data, se sem hora). Todo caso sai explicado."""
+    if statement.card:
+        if statement.balance_cents is None and statement.balance_warning is None:
+            return "sem_saldo", None
+        return "ignorado", ("fatura de cartão: o saldo do arquivo não vira foto de saldo"
+                            " (é dívida, não saldo de conta)")
+    if statement.balance_warning:
+        return "ignorado", f"{statement.balance_warning}: o saldo do arquivo não virou foto"
+    if statement.balance_cents is None:
+        return "sem_saldo", "o extrato não traz saldo (LEDGERBAL): nenhuma foto de saldo gravada"
+    captured = statement.balance_at or statement.balance_date
+    write = save_account_snapshot(conn, account_id, statement.balance_date,
+                                  statement.balance_cents, captured, "ofx")
+    day = statement.balance_date
+    mine = f"saldo de {day[8:10]}/{day[5:7]}/{day[:4]} ({describe_capture('ofx', captured)})"
+    if write.outcome == "gravado":
+        return "gravado", f"{mine} gravado como foto do dia"
+    if write.outcome == "igual":
+        return "igual", f"{mine} já estava gravado"
+    old = describe_capture(write.previous[2], write.previous[1])
+    if write.outcome == "substituido":
+        return "substituido", f"{mine} substituiu a foto anterior ({old}): {write.reason}"
+    return "ignorado", f"{mine} não foi gravado; ficou a foto que já existia ({old}): {write.reason}"

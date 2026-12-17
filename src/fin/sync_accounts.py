@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, datetime
+from typing import NamedTuple
 
 from fin.health import Health
-from fin.normalize import fold, local_date, number_tail, to_cents
+from fin.normalize import LOCAL_TZ, fold, local_date, number_tail, to_cents
 
 
 def upsert_item(conn: sqlite3.Connection, item: dict, health: Health, now: str) -> None:
@@ -55,18 +56,66 @@ def resolve_key_clash(conn: sqlite3.Connection, table: str, key_col: str, key: s
     return candidate
 
 
+class SnapshotWrite(NamedTuple):
+    outcome: str                  # 'gravado' | 'substituido' | 'igual' | 'ignorado'
+    reason: str | None            # por que substituiu ou ignorou (texto curto, sem valores)
+    previous: tuple | None        # (balance_cents, captured_at, source) que já existia
+
+
+def capture_instant(captured_at: str | None) -> datetime | None:
+    """Instante da captura; None quando a hora não é conhecida (só a data, AAAA-MM-DD).
+    Sem fuso, a hora é a local."""
+    if not captured_at or len(captured_at) == 10:
+        return None
+    dt = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=LOCAL_TZ)
+
+
+def describe_capture(source: str, captured_at: str | None) -> str:
+    """'Pluggy às 14:30' / 'extrato OFX sem hora' (hora local)."""
+    who = "extrato OFX" if source == "ofx" else "Pluggy"
+    at = capture_instant(captured_at)
+    return f"{who} às {at.astimezone(LOCAL_TZ):%H:%M}" if at else f"{who} sem hora"
+
+
 def save_account_snapshot(conn: sqlite3.Connection, account_id: int, day: str,
-                          balance_cents: int, captured_at: str, source: str) -> None:
-    """Foto do saldo da conta no dia (`account_snapshots`, E9.0). Na mesma data, a coleta mais
-    recente vence (fica mais perto do fim do dia); OFX nunca substitui uma foto da Pluggy."""
+                          balance_cents: int, captured_at: str, source: str) -> SnapshotWrite:
+    """Foto do saldo da conta no dia (`account_snapshots`, E9.0), uma por conta e data. Quando já
+    há foto na data, fica a de hora mais tardia (mais perto do fim do dia), seja Pluggy ou OFX:
+    - as duas com hora: vence a mais tardia (empate: a nova);
+    - só uma com hora: vence a que tem hora (a sem hora pode ser do início do dia);
+    - nenhuma com hora (só OFX sem hora): vence a importada por último.
+    Devolve o que aconteceu, para o chamador avisar (o import OFX mostra no ImportReport)."""
+    prev = conn.execute(
+        "SELECT balance_cents, captured_at, source FROM account_snapshots"
+        " WHERE account_id = ? AND date = ?", (account_id, day)).fetchone()
+    if prev is not None:
+        prev = tuple(prev)
+        if prev == (balance_cents, captured_at, source):
+            return SnapshotWrite("igual", None, prev)
+        new_at, old_at = capture_instant(captured_at), capture_instant(prev[1])
+        if new_at and old_at:
+            keep = new_at < old_at
+            reason = ("a foto que já existia foi lida mais tarde no dia" if keep
+                      else "esta leitura é mais tardia no dia")
+        elif old_at:
+            keep, reason = True, "a foto que já existia tem hora e esta não"
+        elif new_at:
+            keep, reason = False, "a foto que já existia não tinha hora e esta tem"
+        else:
+            keep, reason = False, "nenhuma das duas tem hora: vale a importada por último"
+        if keep:
+            return SnapshotWrite("ignorado", reason, prev)
     conn.execute(
         """INSERT INTO account_snapshots(account_id, date, balance_cents, captured_at, source)
            VALUES (?,?,?,?,?)
            ON CONFLICT(account_id, date) DO UPDATE SET balance_cents=excluded.balance_cents,
-               captured_at=excluded.captured_at, source=excluded.source
-           WHERE excluded.source = 'pluggy' OR account_snapshots.source = 'ofx'""",
+               captured_at=excluded.captured_at, source=excluded.source""",
         (account_id, day, balance_cents, captured_at, source),
     )
+    if prev is None:
+        return SnapshotWrite("gravado", None, None)
+    return SnapshotWrite("substituido", reason, prev)
 
 
 def sync_accounts(conn: sqlite3.Connection, client, item: dict, now: str,

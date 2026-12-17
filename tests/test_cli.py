@@ -214,7 +214,10 @@ def test_cli_import_ofx(cli_runner, db_path):
     assert res.exit_code == 0, res.output
     assert "3" in res.stdout
     res = cli_runner.invoke(app, ["import-ofx", str(OFX), "--nova-conta", "Inter OFX", "--json"])
-    assert json.loads(res.stdout) == {"inserted": 0, "skipped": 3, "duplicates": 0}
+    out = json.loads(res.stdout)
+    assert {k: out[k] for k in ("inserted", "skipped", "duplicates")} == {
+        "inserted": 0, "skipped": 3, "duplicates": 0}
+    assert out["balance"] == "igual" and "já estava gravado" in out["balance_note"]
     conn = connect(db_path)
     assert conn.execute("select count(*) from transactions").fetchone()[0] == 3
 
@@ -622,6 +625,26 @@ def test_cli_saldo_em_range_and_cards(cli_runner, db_path):
     assert [a["name"] for a in out["accounts"]] == ["Corrente"]
     assert [c["name"] for c in out["cards"]] == ["Cartao"]
     assert out["accounts"][0]["range_cents"] == [95000, 100000]
+    # no próprio dia da foto (lida às 15:00) o salário sem hora pode ter entrado depois: faixa
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-06"])
+    assert "entre R$ 1.000,00 e R$ 1.050,00" in res.stdout
+    assert "captura parcial do dia, 15:00: faixa de fim de dia" in res.stdout
+    assert "valor lido às 15:00: R$ 1.000,00 (não é o saldo de fim de dia)" in res.stdout
+    acc = json.loads(cli_runner.invoke(app, ["saldo-em", "2026-11-06", "--json"]).stdout)["accounts"][0]
+    assert (acc["balance_cents"], acc["range_cents"], acc["snapshot_cents"]) == (None, [100000, 105000], 100000)
+
+
+def test_cli_saldo_em_weight_zero_is_not_mine(cli_runner, db_path):
+    _seed(db_path, accounts=[("manual:Corrente", "Corrente", 0)])
+    _snapshot(db_path, 1, "2026-11-06", 100000)
+    conn = connect(db_path)
+    conn.execute("insert into account_weights(account_id, weight_pct, created_at) values (1, 0, 'x')")
+    conn.commit()
+    conn.close()
+    res = cli_runner.invoke(app, ["saldo-em", "2026-11-06"])
+    assert res.exit_code == 0, res.output
+    assert "conta marcada como não minha (peso 0%): sua parte R$ 0,00 (confirme)" in res.stdout
+    assert "peso de gastos" not in res.stdout
 
 @pytest.mark.parametrize("arg,msg", [("31/12/2026", "AAAA-MM-DD"), ("2026-11-08", "ainda não chegou")])
 def test_cli_saldo_em_rejects_bad_or_future_date(cli_runner, db_path, arg, msg):

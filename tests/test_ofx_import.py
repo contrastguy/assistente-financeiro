@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -193,18 +194,55 @@ def test_ledger_balance_writes_ofx_snapshot_on_dtasof(conn):
 def test_ofx_snapshot_does_not_overwrite_pluggy(conn):
     import_ofx(conn, INTER, new_account_name="Inter manual")
     acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
-    conn.execute("UPDATE account_snapshots SET balance_cents = 1, source = 'pluggy'")
-    import_ofx(conn, INTER, account_id=acc)
+    conn.execute("UPDATE account_snapshots SET balance_cents = 1, source = 'pluggy',"
+                 " captured_at = '2026-11-05T18:00:00+00:00'")
+    report = import_ofx(conn, INTER, account_id=acc)   # OFX sem hora: a captura com hora fica
     assert _ofx_snaps(conn) == [("2026-11-05", 1, "pluggy")]
+    assert report.balance == "ignorado"
+    assert "Pluggy às 15:00" in report.balance_note and "tem hora e esta não" in report.balance_note
+
+
+def _with_dtasof(tmp_path, value, name="asof.ofx"):
+    raw = INTER.read_bytes().decode("utf-8")
+    f = tmp_path / name
+    f.write_bytes(raw.replace("<DTASOF>20261105</DTASOF>", f"<DTASOF>{value}</DTASOF>").encode("utf-8"))
+    return f
+
+
+def test_later_ofx_with_hour_replaces_partial_pluggy_capture(conn, tmp_path):
+    import_ofx(conn, INTER, new_account_name="Inter manual")
+    acc = conn.execute("SELECT id FROM accounts").fetchone()[0]
+    conn.execute("UPDATE account_snapshots SET balance_cents = 1, source = 'pluggy',"
+                 " captured_at = '2026-11-05T13:00:00+00:00'")       # Pluggy às 10:00
+    report = import_ofx(conn, _with_dtasof(tmp_path, "20261105220000[-3:BRT]"), account_id=acc)
+    assert _ofx_snaps(conn) == [("2026-11-05", 10050, "ofx")]
+    assert conn.execute("SELECT captured_at FROM account_snapshots").fetchone()[0] == (
+        "2026-11-06T01:00:00+00:00")
+    assert report.balance == "substituido"
+    assert "extrato OFX às 22:00" in report.balance_note and "Pluggy às 10:00" in report.balance_note
+    # um OFX das 08:00 do mesmo dia é anterior à foto que ficou: ignorado, e o relatório diz
+    report = import_ofx(conn, _with_dtasof(tmp_path, "20261105080000[-3:BRT]", "cedo.ofx"),
+                        account_id=acc)
+    assert report.balance == "ignorado" and "mais tarde" in report.balance_note
+    assert _ofx_snaps(conn) == [("2026-11-05", 10050, "ofx")]
+
+
+def test_import_report_explains_balance_outcome(conn):
+    first = import_ofx(conn, INTER, new_account_name="Inter manual")
+    assert first.balance == "gravado" and "05/11/2026 (extrato OFX sem hora)" in first.balance_note
+    again = import_ofx(conn, INTER, new_account_name="Inter manual")
+    assert again.balance == "igual" and "já estava gravado" in again.balance_note
+    assert again == ImportReport(0, 3, 0)   # campos do saldo não entram na comparação
 
 
 def test_ledger_balance_without_dtasof_writes_no_snapshot(conn, tmp_path):
     raw = INTER.read_bytes().decode("utf-8")
     f = tmp_path / "semdata.ofx"
     f.write_bytes(raw.replace("<DTASOF>20261105</DTASOF>", "").encode("utf-8"))
-    import_ofx(conn, f, new_account_name="S")
+    report = import_ofx(conn, f, new_account_name="S")
     assert conn.execute("SELECT balance_cents FROM accounts").fetchone()[0] == 10050
     assert _ofx_snaps(conn) == []
+    assert report.balance == "ignorado" and "sem data (DTASOF)" in report.balance_note
 
 
 def test_without_ledger_balance_no_snapshot(conn, tmp_path):
@@ -213,8 +251,9 @@ def test_without_ledger_balance_no_snapshot(conn, tmp_path):
     end = raw.index("</LEDGERBAL>") + len("</LEDGERBAL>")
     f = tmp_path / "semsaldo.ofx"
     f.write_bytes((raw[:start] + raw[end:]).encode("utf-8"))
-    import_ofx(conn, f, new_account_name="S")
+    report = import_ofx(conn, f, new_account_name="S")
     assert _ofx_snaps(conn) == []
+    assert report.balance == "sem_saldo" and "não traz saldo" in report.balance_note
 
 
 def test_preview_writes_no_snapshot(conn):
@@ -231,11 +270,49 @@ def test_preview_writes_no_snapshot(conn):
     ("20270101013000[0:GMT]", ("2026-12-31", "2027-01-01T01:30:00+00:00")),   # 22:30 em SP
     ("20270101013000.000[+0:UTC]", ("2026-12-31", "2027-01-01T01:30:00+00:00")),
     ("20261231235959", ("2026-12-31", "2027-01-01T02:59:59+00:00")),         # sem fuso: local
-    ("20261231000000[-3:BRT]", ("2026-12-31", "2026-12-31")),                # meia-noite: sem hora
-    ("lixo", None),
+    ("20261231000000[-3:BRT]", ("2026-12-31", "2026-12-31")),                # meia-noite local: sem hora
+    ("20261231000000", ("2026-12-31", "2026-12-31")),                        # idem, sem fuso
+    ("20270101000000[0:GMT]", ("2026-12-31", "2027-01-01T00:00:00+00:00")),  # 21:00 de 31/12 em SP
+    ("20261231000000[+9:JST]", ("2026-12-30", "2026-12-30T15:00:00+00:00")), # 12:00 de 30/12 em SP
+    ("202612311830[-3:BRT]", ("2026-12-31", "2026-12-31T21:30:00+00:00")),   # HHMM sem segundos
+    ("20261231[0:GMT]", ("2026-12-31", "2026-12-31")),                       # só data
 ])
 def test_dtasof_timezone(raw, expected):
     assert _asof(raw) == expected
+
+
+@pytest.mark.parametrize("raw,reason", [
+    ("lixo", "formato não suportado"),
+    ("2026-12-31", "formato não suportado"),
+    ("20261231T120000", "formato não suportado"),
+    ("20261231120000 BRT", "formato não suportado"),
+    ("20261332", "data do saldo (DTASOF) inválida"),
+    ("20261231250000", "hora do saldo (DTASOF) inválida"),
+    ("20261231120000[-20:XXX]", "fuso do saldo (DTASOF) fora do intervalo"),
+])
+def test_dtasof_unsupported_raises_with_reason(raw, reason):
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        _asof(raw)
+
+
+def test_unsupported_dtasof_is_reported_not_silent(conn, tmp_path):
+    f = _with_dtasof(tmp_path, "2026-11-05T10:00")
+    statement = parse_statement(f.read_bytes(), f.name)
+    assert statement.balance_cents == 10050 and statement.balance_date is None
+    assert "formato não suportado" in statement.balance_warning
+    report = import_ofx(conn, f, new_account_name="S")
+    assert _ofx_snaps(conn) == []
+    assert report.balance == "ignorado" and "não virou foto" in report.balance_note
+    assert "2026-11-05T10:00" not in report.balance_note   # não ecoa o conteúdo do arquivo
+
+
+def test_unreadable_balamt_is_reported(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    f = tmp_path / "balamt.ofx"
+    f.write_bytes(raw.replace("<BALAMT>100.50</BALAMT>", "<BALAMT>cem</BALAMT>").encode("utf-8"))
+    report = import_ofx(conn, f, new_account_name="S")
+    assert _ofx_snaps(conn) == []
+    assert report.balance == "ignorado" and "BALAMT" in report.balance_note
 
 
 def test_dtasof_with_utc_timezone_moves_snapshot_to_local_day(conn, tmp_path):
@@ -258,5 +335,6 @@ def test_credit_card_statement_writes_no_snapshot(conn, tmp_path):
     f = tmp_path / "cartao.ofx"
     f.write_bytes(card.encode("utf-8"))
     assert parse_statement(f.read_bytes(), f.name).card
-    import_ofx(conn, f, new_account_name="Cartão manual")
+    report = import_ofx(conn, f, new_account_name="Cartão manual")
     assert _ofx_snaps(conn) == []
+    assert report.balance == "ignorado" and "fatura de cartão" in report.balance_note

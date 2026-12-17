@@ -30,8 +30,11 @@ def test_same_day_snapshot_is_partial_capture_with_time(conn):
     b = balance_on(conn, acc, date(2027, 1, 2))
     assert (b.cents, b.source, b.as_of, b.origin, b.captured_at, b.stale_days, b.range_cents) == (
         12345, "foto", "2027-01-02", "pluggy", TS, 0, None)
-    assert len(b.warnings) == 1
+    assert b.snapshot_cents == 12345
+    assert len(b.warnings) == 2
     assert "captura parcial" in b.warnings[0] and "15:30 de 02/01/2027" in b.warnings[0]
+    # sem movimentos no dia, o valor é pontual, mas o aviso diz o que ainda pode faltar
+    assert "sem foto seguinte" in b.warnings[1] and "15:30" in b.warnings[1]
 
 
 def test_captured_local_converts_utc_and_keeps_unknown_hour():
@@ -117,15 +120,86 @@ def test_no_snapshot_is_none(conn):
     assert balance_on(conn, acc, "2026-12-31") is None
 
 
-def test_ofx_never_overwrites_pluggy_but_pluggy_overwrites_ofx(conn):
+def test_same_day_snapshot_latest_known_hour_wins(conn):
+    """Na mesma data fica a foto de hora mais tardia, Pluggy ou OFX; sem hora perde para com hora;
+    duas sem hora (só OFX): vale a última importada."""
     add_item(conn)
     a, b = add_account(conn, "A"), add_account(conn, "B", tail="9999")
+    c, d = add_account(conn, "C", tail="7777"), add_account(conn, "D", tail="6666")
     _snap(conn, a, "2026-12-31", 100)
-    _snap(conn, a, "2026-12-31", 999, source="ofx")
-    _snap(conn, b, "2026-12-31", 999, source="ofx")
-    _snap(conn, b, "2026-12-31", 200)
-    _snap(conn, a, "2026-12-31", 150)  # nova coleta no mesmo dia: a última vale
-    assert _snaps(conn) == [(a, "2026-12-31", 150, "pluggy"), (b, "2026-12-31", 200, "pluggy")]
+    assert save_account_snapshot(conn, a, "2026-12-31", 999, "2026-12-31", "ofx").outcome == "ignorado"
+    _snap(conn, b, "2026-12-31", 999, source="ofx", captured_at="2026-12-31")
+    assert save_account_snapshot(conn, b, "2026-12-31", 200, TS, "pluggy").outcome == "substituido"
+    _snap(conn, a, "2026-12-31", 150)  # nova coleta no mesmo horário: a última vale
+    # Pluggy às 15:30; OFX das 23:00 (02:00 UTC do dia seguinte) é mais tardio e substitui
+    _snap(conn, c, "2026-12-31", 300, captured_at="2026-12-31T18:30:00+00:00")
+    w = save_account_snapshot(conn, c, "2026-12-31", 350, "2027-01-01T02:00:00+00:00", "ofx")
+    assert (w.outcome, w.previous) == ("substituido", (300, "2026-12-31T18:30:00+00:00", "pluggy"))
+    later = save_account_snapshot(conn, c, "2026-12-31", 1, "2026-12-31T15:00:00+00:00", "pluggy")
+    assert later.outcome == "ignorado" and "mais tarde" in later.reason
+    _snap(conn, d, "2026-12-31", 400, source="ofx", captured_at="2026-12-31")
+    assert save_account_snapshot(conn, d, "2026-12-31", 450, "2026-12-31", "ofx").outcome == "substituido"
+    assert save_account_snapshot(conn, d, "2026-12-31", 450, "2026-12-31", "ofx").outcome == "igual"
+    assert _snaps(conn) == [(a, "2026-12-31", 150, "pluggy"), (b, "2026-12-31", 200, "pluggy"),
+                            (c, "2026-12-31", 350, "ofx"), (d, "2026-12-31", 450, "ofx")]
+
+
+TS31 = "2026-12-31T18:30:00+00:00"   # 15:30 de 31/12 em São Paulo
+
+
+def test_partial_capture_with_day_movements_is_a_range(conn):
+    """Leitura às 15:30 e movimentos do dia sem hora: qualquer parte deles pode ter entrado depois
+    da leitura, então o fim do dia fica entre lido + saídas e lido + entradas."""
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
+    add_tx(conn, acc, "2026-12-31", "salario", 5000)
+    add_tx(conn, acc, "2026-12-31", "padaria", -400)
+    add_tx(conn, acc, "2026-12-30", "outro dia, não conta", -999)
+    b = balance_on(conn, acc, "2026-12-31")
+    assert (b.cents, b.source, b.snapshot_cents, b.range_cents) == (
+        None, "foto", 100000, (100000 - 400, 100000 + 5000))
+    assert any("15:30" in w and "faixa" in w for w in b.warnings)
+    assert any("sem foto seguinte" in w for w in b.warnings)
+
+
+def test_partial_capture_range_checked_with_next_day_snapshot(conn):
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
+    add_tx(conn, acc, "2026-12-31", "salario", 5000)
+    add_tx(conn, acc, "2026-12-31", "padaria", -400)
+    _snap(conn, acc, "2027-01-01", 104600, captured_at="2027-01-01T13:00:00+00:00")
+    b = balance_on(conn, acc, "2026-12-31")   # 01/01 sem movimentos: fecha num ponto
+    assert (b.cents, b.range_cents, b.snapshot_cents) == (104600, None, 100000)
+    assert any("conferido com a foto de 01/01/2027" in w for w in b.warnings)
+    add_tx(conn, acc, "2027-01-01", "pix recebido", 1000)   # agora 01/01 também tem movimento
+    _snap(conn, acc, "2027-01-01", 105600, captured_at="2027-01-01T14:00:00+00:00")
+    b = balance_on(conn, acc, "2026-12-31")
+    assert (b.cents, b.range_cents) == (None, (104600, 105000))   # [99600,105000] ∩ [104600,105600]
+    assert any("estreitada" in w for w in b.warnings)
+
+
+def test_partial_capture_that_does_not_match_next_snapshot_keeps_own_range(conn):
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
+    add_tx(conn, acc, "2026-12-31", "padaria", -400)
+    _snap(conn, acc, "2027-01-01", 200000, captured_at="2027-01-01T13:00:00+00:00")
+    b = balance_on(conn, acc, "2026-12-31")
+    assert (b.cents, b.range_cents) == (None, (99600, 100000))
+    assert any("não fecha" in w for w in b.warnings)
+
+
+def test_capture_at_end_of_day_is_a_point_and_unknown_hour_is_a_range(conn):
+    add_item(conn)
+    late, nohour = add_account(conn, "Tarde"), add_account(conn, "Sem hora", tail="2222")
+    for acc in (late, nohour):
+        add_tx(conn, acc, "2026-12-31", "padaria", -400)
+    _snap(conn, late, "2026-12-31", 5000, source="ofx", captured_at="2027-01-01T02:59:59+00:00")
+    _snap(conn, nohour, "2026-12-31", 5000, source="ofx", captured_at="2026-12-31")
+    b = balance_on(conn, late, "2026-12-31")    # 23:59:59 em SP
+    assert (b.cents, b.range_cents) == (5000, None) and "fim do dia" in b.warnings[0]
+    b = balance_on(conn, nohour, "2026-12-31")  # 00:00 ou 23:59? o banco não disse
+    assert (b.cents, b.range_cents) == (None, (4600, 5000))
+    assert any("hora não informada" in w for w in b.warnings)
 
 
 def test_balances_on_cards_hidden_accounts_and_share(conn):
@@ -149,6 +223,17 @@ def test_balances_on_cards_hidden_accounts_and_share(conn):
     assert rows[cur]["balance_cents"] is None and rows[cur]["warnings"] == []
     c = rows[card]
     assert c["is_card"] and c["share_pct"] is None and c["warnings"][0].startswith("cartão de crédito")
+
+
+def test_balances_on_weight_zero_says_not_mine(conn):
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 300, captured_at=TS31)
+    conn.execute("INSERT INTO account_weights(account_id, weight_pct, created_at) VALUES (?, 0, 'x')",
+                 (acc,))
+    [r] = balances_on(conn, date(2026, 12, 31))
+    assert (r["balance_cents"], r["share_pct"], r["share_cents"], r["snapshot_cents"]) == (300, 0, 0, 300)
+    assert any(w.startswith("conta marcada como não minha (peso 0%)") for w in r["warnings"])
+    assert not any("peso de gastos" in w for w in r["warnings"])
 
 
 def _inv(conn, key, name, item="it1"):

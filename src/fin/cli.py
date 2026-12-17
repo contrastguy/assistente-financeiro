@@ -506,11 +506,14 @@ def _balance_label(r: dict) -> str:
     """Rótulo curto de como o número foi obtido; os detalhes vão nos avisos abaixo da linha."""
     src, when = r.get("source"), r.get("captured_at_local")
     if src == "foto":
-        if r.get("origin") == "ofx":
-            return "extrato OFX do dia" + (f", {when[11:]}" if when else ", sem hora")
         if r.get("captured_at_local") is None and r.get("captured_at") is None:
             return "foto do dia (sem hora)"
-        return "captura parcial do dia" + (f", {when[11:]}" if when else "")
+        hour = f", {when[11:]}" if when else ", sem hora"
+        if when and when[11:] >= "23:59":
+            kind = "extrato OFX do fim do dia" if r.get("origin") == "ofx" else "captura do fim do dia"
+        else:
+            kind = "extrato OFX do dia" if r.get("origin") == "ofx" else "captura parcial do dia"
+        return kind + hour + (": faixa de fim de dia" if r.get("range_cents") else "")
     if src == "reconstruido":
         return "ESTIMATIVA"
     if src == "anterior":
@@ -537,7 +540,14 @@ _SALDO_EM_NOTES = (
 def _echo_balance_rows(rows: list[dict]) -> None:
     for r in rows:
         typer.echo(f"  {r['name']:<28} {_balance_value(r):>16}  {_balance_label(r)}")
-        if r.get("share_cents") is not None:
+        if r.get("range_cents") and r.get("snapshot_cents") is not None:
+            when = r.get("captured_at_local")
+            typer.echo(f"      valor lido {'às ' + when[11:] if when else '(hora não informada)'}:"
+                       f" {format_brl(r['snapshot_cents'])} (não é o saldo de fim de dia)")
+        if r.get("share_pct") == 0:
+            typer.echo("      conta marcada como não minha (peso 0%): sua parte"
+                       f" {format_brl(0)} (confirme)")
+        elif r.get("share_cents") is not None:
             typer.echo(f"      sua parte pelo peso de gastos ({r['share_pct']}%):"
                        f" {format_brl(r['share_cents'])} (confirme)")
         for w in r.get("warnings") or ():
@@ -658,6 +668,8 @@ def import_ofx_cmd(
         return _print_json(asdict(report))
     typer.echo(f"Importadas: {report.inserted}. Já existentes (ignoradas): {report.skipped}."
                f" Marcadas como duplicata: {report.duplicates}.")
+    if report.balance_note:
+        typer.echo(f"Saldo: {report.balance_note}.")
 
 
 @regra_app.command("add")
