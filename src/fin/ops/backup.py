@@ -224,6 +224,9 @@ def _prepare_dest(conn: sqlite3.Connection, dest_dir: Path, new_volume: bool) ->
         notes += _restrict_acl(dest_dir)
     # sem GUID no banco: adota o marcador da pasta (backup anterior a ele) ou cria um novo
     guid = str(uuid.uuid4()) if new_volume else (known or found or str(uuid.uuid4()))
+    if new_volume and found is not None:  # pasta já era de outro backup: fica registrado
+        log.warning("backup: --novo-disco substitui o marcador %s… de %s", found[:8], dest_dir)
+        notes.append(f"marcador anterior substituído ({found[:8]}…)")
     if found != guid:
         try:
             marker.write_text(guid, encoding="ascii")
@@ -440,7 +443,7 @@ def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datet
         reason = _short(str(exc) if isinstance(exc, BackupFailed) else _exc_reason(exc))
         log.warning("backup do dia falhou: %s", reason)
         if verified:  # temporário velho de um backup interrompido sai mesmo com falha
-            _apply_prune(result, prune(dest_dir, today, now_utc.timestamp(), only_tmp=True))
+            _apply_prune(result, _safe_prune(dest_dir, today, now_utc.timestamp(), only_tmp=True))
         note = _note(result)
         warned: list[bool] = []
         result.error = reason
@@ -453,7 +456,7 @@ def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datet
         result.warned = result.state_saved and bool(warned) and warned[-1]
         return result
     result.status, result.path = status, final
-    _apply_prune(result, prune(dest_dir, today, now_utc.timestamp()))
+    _apply_prune(result, _safe_prune(dest_dir, today, now_utc.timestamp()))
     note = _note(result)
     result.state_saved = _save(conn, "last_backup_at", lambda c: _mark_done(
         c, done_at, today, guid, note, copied=status == "ok"))
@@ -463,8 +466,17 @@ def _daily(conn: sqlite3.Connection, dest_dir: Path, today: date, now_utc: datet
 def _apply_prune(result: BackupResult, pruned: PruneResult) -> None:
     result.pruned, result.prune_failures = pruned.removed, pruned.failures
     if pruned.failures:
-        result.notes.append(f"a retenção não conseguiu apagar {pruned.failures} arquivo(s)"
-                            " na pasta de backup")
+        result.notes.append(f"a retenção não conseguiu ler ou apagar {pruned.failures}"
+                            " arquivo(s) na pasta de backup")
+
+
+def _safe_prune(dest_dir: Path, today: date, now_ts: float, *, only_tmp: bool = False) -> PruneResult:
+    """A retenção nunca derruba o backup: erro de acesso/E/S vira falha contada (e nota)."""
+    try:
+        return prune(dest_dir, today, now_ts, only_tmp=only_tmp)
+    except OSError as exc:
+        log.warning("backup: retenção interrompida em %s: %r", dest_dir, exc)
+        return PruneResult(failures=1)
 
 
 def _note(result: BackupResult) -> str | None:
@@ -473,6 +485,16 @@ def _note(result: BackupResult) -> str | None:
 
 
 # ---------------------------------------------------------------- retenção
+
+def _is_file(p: Path, out: PruneResult) -> bool:
+    """is_file() que não levanta: acesso negado/E/S conta como falha e o arquivo fica."""
+    try:
+        return p.is_file()
+    except OSError as exc:
+        log.warning("backup: retenção não leu %s: %r", p, exc)
+        out.failures += 1
+        return False
+
 
 def prune(dest_dir: Path, today: date, now_ts: float | None = None, *,
           only_tmp: bool = False) -> PruneResult:
@@ -498,7 +520,8 @@ def prune(dest_dir: Path, today: date, now_ts: float | None = None, *,
             try:
                 if p.is_file() and now_ts - p.stat().st_mtime > TMP_MAX_AGE_S:
                     stale_tmp.append(p)
-            except OSError:
+            except OSError as exc:
+                log.warning("backup: retenção não leu %s: %r", p, exc)
                 out.failures += 1
             continue
         if only_tmp:
@@ -509,11 +532,11 @@ def prune(dest_dir: Path, today: date, now_ts: float | None = None, *,
                 stamp = datetime.strptime(b.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
-            if p.is_file():
+            if _is_file(p, out):
                 bad.append((stamp, p))
             continue
         m = _NAME_RE.fullmatch(p.name)
-        if m is None or not p.is_file():
+        if m is None or not _is_file(p, out):
             continue
         try:
             day = date.fromisoformat(m.group(1))

@@ -461,7 +461,7 @@ def test_prune_counts_failures_and_daily_backup_shows_a_note(conn, tmp_path, mon
     _add_run(conn)
     r = daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY, now_utc=NOW)
     assert r.status == "ok" and r.prune_failures == 2
-    note = "a retenção não conseguiu apagar 2 arquivo(s) na pasta de backup"
+    note = "a retenção não conseguiu ler ou apagar 2 arquivo(s) na pasta de backup"
     assert _state(conn, "backup_note") == note and f"Nota do backup: {note}" in describe(conn, NOW)
     monkeypatch.setattr(backup, "prune", lambda *a, **k: PruneResult([], 0))
     daily_backup(tmp_path / "fin.db", tmp_path / "novo", TODAY + timedelta(days=1),
@@ -731,3 +731,69 @@ def test_b7_backup_json_exposes_the_state_even_without_connections(cli_db, tmp_p
     data = json.loads(r.stdout)
     assert data["backup"]["last_backup_at"] == "2026-12-17T11:00:00+00:00" and data["backup"]["error"] is None
     assert json.loads(CliRunner().invoke(app, ["status", "--json"]).stdout) == []  # contrato mantido
+
+
+# ---------------------------------------------------------------- corretivo T3 (fix3)
+
+def _deny_is_file(monkeypatch, dest):
+    real = type(dest).is_file
+
+    def is_file(self):
+        if self.name.startswith("fin-2026-11-"):
+            raise PermissionError(13, "Acesso negado")
+        return real(self)
+
+    monkeypatch.setattr(type(dest), "is_file", is_file)
+
+
+def test_fix3_is_file_error_in_prune_is_counted_on_success(conn, tmp_path, monkeypatch):
+    dest = _first_backup(conn, tmp_path)
+    for i in range(1, 4):
+        _touch(dest, f"fin-2026-11-{i:02d}.db")
+    _deny_is_file(monkeypatch, dest)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "ok" and r.prune_failures == 3 and r.state_saved
+    assert _state(conn, "last_backup_at") == "2026-12-18T11:00:00+00:00"
+    assert "não conseguiu ler ou apagar 3 arquivo(s)" in _state(conn, "backup_note")
+
+
+def test_fix3_prune_error_on_failure_path_keeps_backup_error(conn, tmp_path, monkeypatch):
+    dest = _first_backup(conn, tmp_path)
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    real = type(dest).is_file
+
+    def is_file(self):
+        if self.name.endswith(".tmp"):
+            raise PermissionError(13, "Acesso negado")
+        return real(self)
+
+    (dest / ".fin-2026-12-10.db.999.tmp").write_bytes(b"x")
+    monkeypatch.setattr(type(dest), "is_file", is_file)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY + timedelta(days=1), now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and r.error.endswith("cheio") and r.prune_failures == 1
+    assert json.loads(_state(conn, "backup_error"))["reason"] == r.error and r.warned
+
+
+def test_fix3_unexpected_oserror_inside_prune_never_raises(conn, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError(5, "Erro de E/S")
+
+    monkeypatch.setattr(backup, "prune", boom)
+    _add_run(conn)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY, now_utc=NOW)
+    assert r.status == "ok" and r.prune_failures == 1 and _state(conn, "last_backup_at")
+    monkeypatch.setattr(backup, "_free_bytes", lambda p: 0)
+    r = daily_backup(tmp_path / "fin.db", tmp_path / "bk", TODAY + timedelta(days=1),
+                     now_utc=NOW + timedelta(days=1))
+    assert r.status == "falhou" and _state(conn, "backup_error")
+
+
+def test_fix3_new_volume_over_a_folder_with_another_marker_leaves_a_note(conn, tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    old = "abcdef12-0000-4000-8000-000000000000"
+    (dest / MARKER).write_text(old, encoding="ascii")
+    _add_run(conn)
+    r = daily_backup(tmp_path / "fin.db", dest, TODAY, now_utc=NOW, new_volume=True)
+    assert r.status == "ok" and r.notes == ["marcador anterior substituído (abcdef12…)"]
+    assert old not in _state(conn, "backup_note") and (dest / MARKER).read_text(encoding="ascii") != old
