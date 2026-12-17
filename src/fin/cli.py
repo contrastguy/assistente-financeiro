@@ -533,6 +533,8 @@ def _balance_value(r: dict) -> str:
         return format_brl(r["balance_cents"])
     if r.get("range_cents"):
         lo, hi = r["range_cents"]
+        if lo == hi:   # ponto derivado ('conferido'): não é valor lido
+            return f"{format_brl(lo)} (derivado)"
         return f"entre {format_brl(lo)} e {format_brl(hi)}"
     return "-"
 

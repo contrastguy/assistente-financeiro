@@ -169,16 +169,19 @@ def test_partial_capture_range_checked_with_next_day_snapshot(conn):
     add_tx(conn, acc, "2026-12-31", "padaria", -400)
     _snap(conn, acc, "2027-01-01", 104600, captured_at="2027-01-01T13:00:00+00:00")
     b = balance_on(conn, acc, "2026-12-31")   # 01/01 sem movimentos: estreita até um ponto
-    # o ponto não é o valor lido: origem própria, e o lido segue à parte
-    assert (b.cents, b.source, b.checked_with, b.range_cents, b.snapshot_cents, b.diverges) == (
-        104600, "conferido", "2027-01-01", None, 100000, False)
+    # o ponto não é o valor lido: origem própria, sem cents (faixa x..x marcada como derivada),
+    # e o lido segue à parte
+    assert (b.cents, b.source, b.checked_with, b.range_cents, b.snapshot_cents, b.diverges,
+            b.point_is_derived) == (None, "conferido", "2027-01-01", (104600, 104600), 100000,
+                                    False, True)
     note = next(w for w in b.warnings if w.startswith("RECONSTRUÍDO/CONFERIDO"))
     assert "foto de 01/01/2027" in note and "estreitada" in note
     assert "estiverem completas" in note     # depende das transações importadas
     add_tx(conn, acc, "2027-01-01", "pix recebido", 1000)   # agora 01/01 também tem movimento
     _snap(conn, acc, "2027-01-01", 105600, captured_at="2027-01-01T14:00:00+00:00")
     b = balance_on(conn, acc, "2026-12-31")
-    assert (b.cents, b.source, b.range_cents) == (None, "conferido", (104600, 105000))
+    assert (b.cents, b.source, b.range_cents, b.point_is_derived) == (
+        None, "conferido", (104600, 105000), False)
     assert any("estreitada" in w and "estiverem completas" in w for w in b.warnings)
 
 
@@ -189,7 +192,8 @@ def test_next_snapshot_that_only_confirms_keeps_snapshot_source(conn):
     _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
     _snap(conn, acc, "2027-01-01", 100000, captured_at="2027-01-01T13:00:00+00:00")
     b = balance_on(conn, acc, "2026-12-31")
-    assert (b.cents, b.source, b.checked_with, b.range_cents) == (100000, "foto", None, None)
+    assert (b.cents, b.source, b.checked_with, b.range_cents, b.point_is_derived) == (
+        100000, "foto", None, None, False)
     assert any("conferido com a foto de 01/01/2027" in w and "fecha" in w
                and "estiverem completas" in w for w in b.warnings)
 

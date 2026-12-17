@@ -118,6 +118,9 @@ class BalanceOn:
     # transações importadas entre as duas; só vale se essas transações estiverem completas
     checked_with: str | None = None
     diverges: bool = False   # a faixa do dia e a da foto seguinte não se cruzam (sem valor único)
+    # 'conferido' que estreitou até um ponto: `cents` None e `range_cents` (x, x); o x é derivado
+    # (foto seguinte menos transações), não lido
+    point_is_derived: bool = False
 
 
 # Só conta corrente e poupança: nelas o saldo anda junto com as transações. Cartão não.
@@ -225,7 +228,9 @@ def _back_range(conn: sqlite3.Connection, account_id: int, d: str, nxt) -> tuple
 def _same_day(conn: sqlite3.Connection, account_id: int, d_day: date, row, nxt,
               reconstructable: bool, max_stale_days: int) -> BalanceOn:
     """Foto do próprio dia. O valor lido (`snapshot_cents`) é de uma hora do dia, não do fim dele:
-    - lida a partir de 23:59 locais: vale como fim do dia;
+    - lida a partir de 23:59 locais: vale como fim do dia. Para OFX, o DTASOF 23:59 de um dia já
+      passado na importação é confiado como carimbo do banco (o arquivo não tem como provar a
+      hora); só hora/data posterior à importação é descartada, na gravação (`ofx_import`);
     - senão (ou sem hora), as transações do dia não têm hora e qualquer parte delas pode ter
       entrado depois da leitura: o fim do dia fica em [lido + saídas, lido + entradas]. Sem
       movimentos no dia, a faixa é um ponto (o valor lido), e o aviso diz o que ainda pode faltar;
@@ -234,7 +239,9 @@ def _same_day(conn: sqlite3.Connection, account_id: int, d_day: date, row, nxt,
       completas, e todo aviso de conferência diz isso:
       - contém a faixa do dia: fica a faixa do dia ('foto'), conferida;
       - estreita a faixa do dia: origem 'conferido' (`checked_with` = data da foto usada); o
-        número não é o lido, e o lido segue em `snapshot_cents`;
+        número não é o lido, e o lido segue em `snapshot_cents`. Mesmo que estreite até um ponto,
+        `cents` fica None (quem lê o JSON não confunde derivado com lido): `range_cents` = (x, x)
+        e `point_is_derived`;
       - não se cruzam (falta transação, lançamento fora de ordem): `diverges`, sem valor único,
         e a faixa que cobre as duas, com aviso de divergência."""
     d = d_day.isoformat()
@@ -282,11 +289,12 @@ def _same_day(conn: sqlite3.Connection, account_id: int, d_day: date, row, nxt,
     else:
         notes.append(f"sem foto seguinte (até {max_stale_days} dias) para conferir: movimento não"
                      f" importado depois de {reading} mudaria o saldo de fim de dia")
-    if lo == hi:
+    if lo == hi and source == "foto":
         return BalanceOn(lo, source, d, origin, captured, 0, warnings=tuple(notes),
-                         snapshot_cents=read, checked_with=checked)
+                         snapshot_cents=read)
     return BalanceOn(None, source, d, origin, captured, 0, (lo, hi), tuple(notes),
-                     snapshot_cents=read, checked_with=checked, diverges=diverges)
+                     snapshot_cents=read, checked_with=checked, diverges=diverges,
+                     point_is_derived=source == "conferido" and lo == hi)
 
 
 def _span(lo: int, hi: int) -> str:
@@ -347,6 +355,7 @@ def balances_on(conn: sqlite3.Connection, day: date,
             "snapshot_cents": b.snapshot_cents if b else None,
             "checked_with": b.checked_with if b else None,
             "diverges": b.diverges if b else False,
+            "point_is_derived": b.point_is_derived if b else False,
             "source": b.source if b else None, "as_of": b.as_of if b else None,
             "origin": b.origin if b else None,
             "captured_at": b.captured_at if b else None,

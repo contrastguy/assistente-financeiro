@@ -276,7 +276,9 @@ def _save_balance(conn: sqlite3.Connection, statement: Statement, account_id: in
     captured_at = instante do DTASOF (ou só a data, se sem hora). Todo caso sai explicado.
     DTASOF depois do instante da importação (`at`) não é confiável: data futura é recusada;
     hora futura no dia vira "hora não informada", então não vale como fim de dia nem vence uma
-    captura Pluggy com hora."""
+    captura Pluggy com hora. Hora já passada na importação é confiada como carimbo do banco,
+    inclusive 23:59 de um dia anterior (vale como fim de dia em `queries._same_day`): o arquivo
+    não tem como provar a hora, e um banco que carimba errado não é detectável aqui."""
     if statement.card:
         if statement.balance_cents is None and statement.balance_warning is None:
             return "sem_saldo", None

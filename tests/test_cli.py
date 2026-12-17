@@ -656,13 +656,15 @@ def test_cli_saldo_em_checked_and_divergent(cli_runner, db_path):
     _snapshot(db_path, 1, "2026-11-07", 105000)
     res = cli_runner.invoke(app, ["saldo-em", "2026-11-06"])
     assert res.exit_code == 0, res.output
-    assert "R$ 1.050,00" in res.stdout and "entre R$" not in res.stdout
+    assert "R$ 1.050,00 (derivado)" in res.stdout and "entre R$" not in res.stdout
     assert ("RECONSTRUÍDO/CONFERIDO: captura das 15:00 estreitada pela foto de 07/11/2026"
             " (depende das transações importadas)") in res.stdout
     assert "valor lido às 15:00: R$ 1.000,00" in res.stdout
     acc = json.loads(cli_runner.invoke(app, ["saldo-em", "2026-11-06", "--json"]).stdout)["accounts"][0]
-    assert (acc["balance_cents"], acc["source"], acc["checked_with"], acc["snapshot_cents"],
-            acc["diverges"]) == (105000, "conferido", "2026-11-07", 100000, False)
+    # JSON: o ponto derivado não vai em balance_cents (consumidor não o toma por valor lido)
+    assert (acc["balance_cents"], acc["range_cents"], acc["point_is_derived"], acc["source"],
+            acc["checked_with"], acc["snapshot_cents"], acc["diverges"]) == (
+        None, [105000, 105000], True, "conferido", "2026-11-07", 100000, False)
     conn = connect(db_path)
     conn.execute("update account_snapshots set balance_cents = 300000 where date = '2026-11-07'")
     conn.commit()
