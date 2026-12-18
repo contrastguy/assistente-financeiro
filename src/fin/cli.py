@@ -190,6 +190,7 @@ def bot() -> None:
     from fin import stt
     from fin.chat.claude_cli import ClaudeCli
     from fin.market.refresh import daily_job as market_job
+    from fin.ops import heartbeat
     from fin.telegram.bot import run_bot
     with _errors(), _single_instance(load_db_path(), "bot", "o bot"):
         settings = load_telegram_settings()
@@ -201,8 +202,11 @@ def bot() -> None:
             logging.getLogger("fin.bot").warning(
                 "áudio desligado: rode `fin audio --instalar` e reinicie o bot")
         try:
+            # catch-up do fin-sync após 26 h sem coleta boa: dispara a tarefa agendada
+            catchup = heartbeat.Catchup(runner=heartbeat.schtasks_runner(),
+                                        sync_running=lambda: heartbeat.sync_running(settings.db_path))
             run_bot(settings, ai=ClaudeCli(), market=market_job, transcriber=transcriber,
-                    pdf_passwords=load_pdf_passwords())
+                    pdf_passwords=load_pdf_passwords(), catchup=catchup)
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
 

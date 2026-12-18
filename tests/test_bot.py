@@ -7,6 +7,7 @@ import pytest
 
 from fin.config import TelegramSettings
 from fin.db import connect, migrate
+from fin.ops import heartbeat as heartbeat_mod
 from fin.telegram import bot
 from fin.telegram.bot import bot_iteration, run_bot
 from fin.telegram.client import TelegramError
@@ -324,3 +325,108 @@ def test_iteration_runs_market_job_and_survives_its_failure(conn):
         raise OSError("sem rede")
     bot_iteration(conn, c, 7, NOW, market=boom)  # a rodada segue e o offset avança
     assert offset(conn) == "3"
+
+
+# --- E9.0 T5: batimento, aviso "voltei" e catch-up (executor falso) ---
+
+def _heartbeat(conn):
+    row = conn.execute("SELECT value FROM app_state WHERE key = 'bot_heartbeat'").fetchone()
+    return row[0] if row else None
+
+
+def test_e11_run_bot_says_it_was_away_once_per_start(tmp_path):
+    path = tmp_path / "bot.db"
+    seed = _seed_db(path)
+    seed.execute("INSERT INTO app_state(key, value) VALUES ('bot_heartbeat', ?)",
+                 ("2026-11-10T13:00:00+00:00",))   # 10:00 local; NOW é 12:00 local
+    seed.commit()
+    c = FakeClient()
+    run_bot(TelegramSettings(TOKEN, 7, path), client=c, clock=lambda: NOW,
+            sleep=lambda s: None, max_iterations=3)
+    assert c.sent == ["Fiquei fora das 10:00 às 12:00."]
+    assert [tuple(r) for r in seed.execute(
+        "SELECT source, urgency, sent_at IS NOT NULL FROM outbox")] == [
+        ("sistema", "immediate", 1)]
+    c2 = FakeClient()   # reinício logo depois: sem aviso novo
+    run_bot(TelegramSettings(TOKEN, 7, path), client=c2, clock=lambda: NOW,
+            sleep=lambda s: None, max_iterations=1)
+    assert c2.sent == [] and seed.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+    seed.close()
+
+
+def test_e11_run_bot_new_database_says_nothing_and_starts_beating(tmp_path):
+    c = FakeClient()
+    path = tmp_path / "bot.db"
+    run_bot(TelegramSettings(TOKEN, 7, path), client=c, clock=lambda: NOW,
+            sleep=lambda s: None, max_iterations=1)
+    probe = connect(path)
+    assert c.sent == [] and _heartbeat(probe) == "2026-11-10T15:00:00+00:00"
+    probe.close()
+
+
+def test_run_bot_bug_in_the_notice_never_blocks_the_bot(tmp_path, monkeypatch, caplog):
+    def boom(conn, now):
+        raise ValueError("conteudo")
+    monkeypatch.setattr(bot.heartbeat, "on_start", boom)
+    c = FakeClient([[upd(10)]])
+    sleeps = []
+    with caplog.at_level(logging.ERROR, logger="fin.bot"):
+        run_bot(TelegramSettings(TOKEN, 7, Path(tmp_path / "bot.db")), client=c,
+                clock=lambda: NOW, sleep=sleeps.append, max_iterations=2)
+    assert len(c.sent) == 1 and sleeps == []
+    assert "aviso de volta falhou: ValueError" in caplog.text and "conteudo" not in caplog.text
+
+
+def test_run_bot_retries_the_notice_when_the_database_is_locked(tmp_path, monkeypatch):
+    calls = []
+
+    def locked_once(conn, now):
+        calls.append(now)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(bot.heartbeat, "on_start", locked_once)
+    sleeps = []
+    run_bot(TelegramSettings(TOKEN, 7, Path(tmp_path / "bot.db")), client=FakeClient(),
+            clock=lambda: NOW, sleep=sleeps.append, max_iterations=3)
+    assert len(calls) == 2 and sleeps == [5]
+
+
+def test_iteration_beats_and_fires_catchup_with_fake_runner(conn):
+    conn.execute("INSERT INTO sync_runs(item_id, started_at, finished_at, ok, message)"
+                 " VALUES ('i', '2026-11-09T10:00:00+00:00', '2026-11-09T10:00:00+00:00', 1, 'x')")
+    conn.commit()
+    fired = []
+
+    def runner():
+        assert not conn.in_transaction
+        fired.append(1)
+        return True
+    catchup = heartbeat_mod.Catchup(runner=runner, sync_running=lambda: False)
+    c = FakeClient([[], []])
+    bot_iteration(conn, c, 7, NOW, catchup=catchup)          # coleta boa há 29 h
+    assert fired == [1] and _heartbeat(conn) == "2026-11-10T15:00:00+00:00"
+    later = datetime(2026, 11, 10, 17, 0, tzinfo=timezone.utc)
+    bot_iteration(conn, c, 7, later, catchup=catchup)        # 2 h depois: não repete
+    assert fired == [1] and _heartbeat(conn) == "2026-11-10T17:00:00+00:00"
+
+
+def test_iteration_survives_catchup_failure(conn, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(bot.heartbeat, "maybe_catchup", boom)
+    catchup = heartbeat_mod.Catchup(runner=lambda: pytest.fail("não dispara"),
+                                    sync_running=lambda: False)
+    c = FakeClient([[upd(10)]])
+    with caplog.at_level(logging.ERROR, logger="fin.bot"):
+        bot_iteration(conn, c, 7, NOW, catchup=catchup)
+    assert len(c.sent) == 1 and offset(conn) == "11" and not conn.in_transaction
+    assert "batimento/catch-up falhou: OperationalError" in caplog.text
+
+
+def test_iteration_without_catchup_never_fires(conn):
+    conn.execute("INSERT INTO sync_runs(item_id, started_at, finished_at, ok, message)"
+                 " VALUES ('i', '2026-11-01T10:00:00+00:00', '2026-11-01T10:00:00+00:00', 1, 'x')")
+    conn.commit()
+    bot_iteration(conn, FakeClient([[]]), 7, NOW)
+    assert conn.execute("SELECT count(*) FROM app_state WHERE key = 'sync_catchup_at'"
+                        ).fetchone()[0] == 0
