@@ -216,3 +216,25 @@ def test_sync_running_reads_the_sync_lock(tmp_path):
     (tmp_path / "sync.lock").write_text("424242\n", encoding="ascii")   # sync morto à força
     assert not hb.sync_running(db)
     assert (tmp_path / "sync.lock").read_text(encoding="ascii") == ""
+
+
+def test_t5fix1_schtasks_failure_logs_warning_with_the_code_only(monkeypatch, caplog):
+    class Failed:
+        returncode = 1
+        stdout = b"ERRO: segredo-do-stdout"
+        stderr = b"ERRO: segredo-do-stderr"
+    monkeypatch.setattr(hb.subprocess, "run", lambda args, **kw: Failed())
+    with caplog.at_level(logging.INFO, logger="fin.ops.heartbeat"):
+        assert hb.schtasks_runner()() is False
+    [rec] = caplog.records
+    assert rec.levelno == logging.WARNING and "código 1" in rec.getMessage()
+    assert "segredo" not in caplog.text
+
+
+def test_t5fix1_failed_trigger_is_a_warning_not_info(conn, caplog):
+    sync_run(conn, TEN_AM - timedelta(hours=30))
+    with caplog.at_level(logging.INFO, logger="fin.ops.heartbeat"):
+        assert hb.maybe_catchup(conn, TEN_AM, Runner(conn, result=False))
+    [rec] = caplog.records
+    assert rec.levelno == logging.WARNING and "não disparou" in rec.getMessage()
+    assert "30 h" in rec.getMessage()

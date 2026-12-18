@@ -172,7 +172,10 @@ def maybe_catchup(conn: sqlite3.Connection, now: datetime, runner: Runner, *,
         log.warning("catch-up do fin-sync falhou (%s)", type(err).__name__)
         return True
     age = "nunca" if last_ok is None else f"{int((now - last_ok).total_seconds() // 3600)} h"
-    log.info("catch-up do fin-sync disparado (última coleta boa: %s; ok=%s)", age, ok)
+    if ok:
+        log.info("catch-up do fin-sync disparado (última coleta boa: %s)", age)
+    else:   # o executor já registrou o código de saída; aqui só o contexto
+        log.warning("catch-up do fin-sync não disparou (última coleta boa: %s)", age)
     return True
 
 
@@ -187,6 +190,8 @@ def schtasks_runner(task: str = TASK_NAME) -> Runner:
     def run() -> bool:
         done = subprocess.run([str(exe), "/Run", "/TN", task], capture_output=True,
                               timeout=SCHTASKS_TIMEOUT_S, check=False)
+        if done.returncode != 0:   # só o código: stdout/stderr do schtasks não vão para o log
+            log.warning("schtasks /Run /TN %s falhou (código %s)", task, done.returncode)
         return done.returncode == 0
 
     return run
