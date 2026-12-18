@@ -420,9 +420,25 @@ def test_e9_interval_wait_has_a_ceiling(conn):
     frozen = Clock()
     frozen.sleep = lambda s: frozen.slept.append(s)          # relógio parado: nunca libera
     c = av.Client(KEY, FakeHttp(), conn, "user", now=frozen.now, sleep=frozen.sleep)
-    with pytest.raises(av.MarketDataError, match="muitas consultas seguidas"):
+    with pytest.raises(av.Busy, match="muitas consultas seguidas"):
         c.stats("IVV", "IVV")
     assert sum(frozen.slept) >= av.MAX_WAIT_S and quota.used(conn, "alphavantage", DAY) == 0
+
+
+def test_b2_interval_ceiling_stops_the_batch_once(conn):
+    clock = Clock()
+    client(FakeHttp(), conn, clock=clock).stats("QQQ", "QQQ")        # QQQ com cache válido
+    frozen = Clock(start=clock.t)
+    conn.execute("UPDATE app_state SET value = ? WHERE key = ?",
+                 (quota._iso(frozen.t), quota.LAST_CALL_KEY))       # outro processo acabou de chamar
+    conn.commit()
+    frozen.sleep = lambda s: frozen.slept.append(s)          # relógio parado: o intervalo não libera
+    http = FakeHttp()
+    c = av.Client(KEY, http, conn, "user", now=frozen.now, sleep=frozen.sleep)
+    body, _ = av.analyze(["IVV", "SPY", "QQQ"], c)
+    assert av.MAX_WAIT_S <= sum(frozen.slept) < 2 * av.MAX_WAIT_S     # esperou 1 vez, não 3
+    assert http.calls == [] and "QQQ (USD)" in body
+    assert "Ficaram sem consulta: IVV, SPY." in body and not quota.is_exhausted(conn, DAY)
 
 
 def test_e9_clock_that_went_back_does_not_block_the_source(conn):
@@ -539,7 +555,9 @@ def test_fin_ativo_cli_shares_quota_and_cache_through_the_db(tmp_path, monkeypat
 @pytest.mark.parametrize("text", [
     "api_key=SEGREDO1 invalid", "apikey: SEGREDO1 invalid", "API key is SEGREDO1 invalid",
     "your key as SEGREDO1 invalid", "We have detected your API key as SEGREDO1 invalid",
-    "api-key SEGREDO1 invalid", "KEY=SEGREDO1 invalid",
+    "api-key: SEGREDO1 invalid", "KEY=SEGREDO1 invalid", "API key as: SEGREDO1 invalid",
+    "API key is: SEGREDO1 invalid", '{"apikey": "SEGREDO1", "x": 1} invalid',
+    "my_api_key=SEGREDO1 invalid",
 ])
 def test_b1_redact_key_hint_variants(text):
     out = av._redact(text, None)
@@ -565,3 +583,7 @@ def test_b2_daily_limit_also_serves_cache_without_calling(conn):
     body, _ = av.analyze(["IVV", "SPY"], client(http, conn, clock=clock))
     assert len(http.calls) == 1 and "SPY (USD)" in body
     assert "Ficaram sem consulta: IVV." in body and quota.is_exhausted(conn, DAY)
+
+
+def test_b1_redact_does_not_eat_the_next_word_without_a_separator():
+    assert av._redact("Invalid API key and try again.", None) == "Invalid API key and try again."

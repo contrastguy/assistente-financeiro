@@ -54,9 +54,10 @@ _NOTICE_DAILY = re.compile(r"per day|(?<![a-z_])daily\b")
 _NOTICE_BUSY = re.compile(r"per minute|higher api call frequency")
 _NOTICE_PREMIUM = re.compile(r"premium")
 _URL = re.compile(r"https?://\S+")
-# "api key as X", "API key is X", "api_key=X", "apikey: X", "api-key X" e "key as/is/=/: X"
+# "api key as X", "API key is: X", "api_key=X", "apikey: X", '"apikey": "X"' e "key as/is/=/: X".
+# Exige o separador (as/is/=/:), para não apagar a palavra seguinte em "API key and try again".
 _KEY_HINT = re.compile(
-    r"\b(api[ _-]?key|key(?=\s+(?:as|is)\b|\s*[=:]))(?:\s+(?:as|is)\b|\s*[=:])?\s*\S+",
+    r"(?<![a-z0-9])(api[ _-]?key|key)\"?(?:\s+(?:as|is)\b\s*[=:]?|\s*[=:])\s*\"?[^\s\",}]+",
     re.IGNORECASE)
 _B3 = re.compile(r"^[A-Z]{4}\d{1,2}[A-Z]?$")          # PETR4, BOVA11, TAEE11, KNRI11, SANB3F
 _ANY = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")    # AAPL, BRK-B, IVV, PETR4.SAO
@@ -372,7 +373,9 @@ class Client:
             self._log(function, symbol, slot.reason)
             if slot.reason in ("cota", "esgotado"):
                 raise LimitReached(LIMIT_TEXT)
-            raise MarketDataError("muitas consultas seguidas na Alpha Vantage; tente em 1 minuto")
+            # Busy (não MarketDataError comum): o lote para aqui e os tickers seguintes saem só do
+            # cache, em vez de cada um esperar mais MAX_WAIT_S
+            raise Busy("muitas consultas seguidas na Alpha Vantage; tente em 1 minuto")
 
     def _exhaust(self) -> None:
         now = self._utc()
