@@ -42,14 +42,22 @@ LIMIT_TEXT = "limite diário da fonte atingido, volto amanhã"
 BUSY_TEXT = "muitas consultas seguidas, tente de novo em instantes"
 PREMIUM_TEXT = "essa consulta não está disponível na chave grátis"
 NOTICE_LOG_CHARS = 80
-# Avisos `Note`/`Information` da fonte, do mais restritivo para o menos. O aviso de limite diário
-# costuma citar os planos premium e o de rajada também: por isso a ordem é diário > rajada > premium.
-# "daily" só como palavra solta: "TIME_SERIES_DAILY" (nome da função no aviso de premium) não conta.
+# Avisos `Note`/`Information` da fonte, testados nesta ordem (vence o primeiro que casar):
+#  1) rajada forte: "per second"/"per-second", "spreading out", "burst". O aviso real de rajada
+#     também cita "(25 requests per day)" ao oferecer o plano pago, então precisa vir antes do diário;
+#  2) diário: "per day" ou "daily" como palavra solta ("TIME_SERIES_DAILY" num aviso premium não conta);
+#  3) rajada fraca: "per minute", "higher api call frequency" (o misto "por minuto + por dia" é diário);
+#  4) premium (os avisos de diário e de rajada também citam os planos premium, por isso por último);
+#  5) desconhecido: esgota o dia, como medida conservadora.
+_NOTICE_BURST = re.compile(r"per[- ]second|spreading out|burst")
 _NOTICE_DAILY = re.compile(r"per day|(?<![a-z_])daily\b")
-_NOTICE_BUSY = re.compile(r"per minute|per second|higher api call frequency|spreading out|burst")
+_NOTICE_BUSY = re.compile(r"per minute|higher api call frequency")
 _NOTICE_PREMIUM = re.compile(r"premium")
 _URL = re.compile(r"https?://\S+")
-_KEY_HINT = re.compile(r"(api ?key)(\s+as|\s*[=:])?\s*\S+", re.IGNORECASE)
+# "api key as X", "API key is X", "api_key=X", "apikey: X", "api-key X" e "key as/is/=/: X"
+_KEY_HINT = re.compile(
+    r"\b(api[ _-]?key|key(?=\s+(?:as|is)\b|\s*[=:]))(?:\s+(?:as|is)\b|\s*[=:])?\s*\S+",
+    re.IGNORECASE)
 _B3 = re.compile(r"^[A-Z]{4}\d{1,2}[A-Z]?$")          # PETR4, BOVA11, TAEE11, KNRI11, SANB3F
 _ANY = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")    # AAPL, BRK-B, IVV, PETR4.SAO
 
@@ -171,6 +179,8 @@ def _redact(text: str, secret: str | None) -> str:
 def classify_notice(text: str) -> str:
     """"diario" | "rajada" | "premium" | "desconhecido" (sem diferenciar maiúsculas)."""
     low = text.lower()
+    if _NOTICE_BURST.search(low):
+        return "rajada"
     if _NOTICE_DAILY.search(low):
         return "diario"
     if _NOTICE_BUSY.search(low):
@@ -417,6 +427,16 @@ class Client:
         weekly = self._fetch("TIME_SERIES_WEEKLY", symbol, "Weekly Time Series")
         return compute(ticker, symbol, daily, weekly)
 
+    def cached_stats(self, ticker: str, symbol: str) -> AssetStats | None:
+        """Só do cache válido (sem HTTP, sem cota, sem espera); None se faltar uma das séries."""
+        daily = self._cached("TIME_SERIES_DAILY", symbol)
+        weekly = self._cached("TIME_SERIES_WEEKLY", symbol)
+        if daily is None or weekly is None:
+            return None
+        self._log("TIME_SERIES_DAILY", symbol, "cache")
+        self._log("TIME_SERIES_WEEKLY", symbol, "cache")
+        return compute(ticker, symbol, daily, weekly)
+
 
 def default_client(conn: sqlite3.Connection, bucket: str) -> Client:
     """Cliente com a chave do ambiente e o HTTP de verdade. Estado só no banco (`conn`)."""
@@ -467,18 +487,35 @@ def collect(tickers: list[str], client: Client) -> tuple[list[AssetStats], list[
     """Busca cada ticker: (estatísticas, mensagens de erro já em português)."""
     stats: list[AssetStats] = []
     errors: list[str] = []
+    stopped: MarketDataError | None = None   # limite do dia ou rajada: não chama mais a fonte
+    missing: list[str] = []
     for raw in tickers:
         norm = normalize_ticker(raw)
         if norm is None:
             errors.append(f"{raw}: não parece um ticker válido.")
             continue
         try:
+            if stopped is not None:   # depois da parada, só o cache válido (não gasta cota)
+                hit = client.cached_stats(*norm)
+                if hit is None:
+                    missing.append(norm[0])
+                else:
+                    stats.append(hit)
+                continue
             stats.append(client.stats(*norm))
-        except (NoKey, LimitReached, Busy) as err:   # rajada: não insiste nos outros agora
+        except NoKey as err:
             errors.append(f"Não consegui consultar a bolsa: {err}.")
             break
+        except (LimitReached, Busy) as err:
+            stopped = err
+            missing.append(norm[0])
         except MarketDataError as err:
             errors.append(f"{norm[0]}: {err}.")
+    if stopped is not None:
+        msg = f"Não consegui consultar a bolsa: {stopped}."
+        if missing:
+            msg += f" Ficaram sem consulta: {', '.join(missing)}."
+        errors.append(msg)
     return stats, errors
 
 

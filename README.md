@@ -86,7 +86,8 @@ Cotação e desempenho de ações, ETFs e FIIs (`ALPHAVANTAGE_API_KEY` ou `ALPHA
 - **Cota:** 22 chamadas por dia (data de São Paulo) das 25 da chave grátis; os agentes usam no máximo 8. Cada ativo sem cache gasta 2 chamadas (diária e semanal).
 - **Intervalo:** 1,5 s entre chamadas de qualquer processo, então 3 ativos sem cache levam ~7,5 s. Depois de 10 s de espera somada a consulta desiste com "muitas consultas seguidas".
 - **Cache:** série diária vale 6 h; semanal, 7 dias para ativo dos EUA e 6 h para a B3. Linha com data no futuro (relógio do PC voltou) é descartada e buscada de novo.
-- **Avisos da fonte:** limite diário (ou aviso desconhecido) encerra as consultas do dia; aviso de rajada e de consulta premium não encerram. Nenhum aviso entra no cache, e a chamada conta mesmo assim.
+- **Avisos da fonte:** limite diário (ou aviso desconhecido) encerra as consultas do dia; aviso de rajada e de consulta premium não encerram. Nenhum aviso entra no cache, e a chamada conta mesmo assim. Ordem da classificação (vence a primeira): "per second"/"spreading out"/"burst" = rajada (o aviso real de rajada também cita "25 requests per day"); "per day"/"daily" = diário; "per minute"/"higher api call frequency" = rajada; "premium" = premium; o resto = desconhecido.
+- **Lote interrompido:** se o limite do dia ou a rajada param a consulta no meio, os tickers seguintes só saem do cache válido (sem gastar cota); a resposta nomeia os que ficaram sem consulta.
 - **Para quem mexe no código:** reservar a cota **commita qualquer escrita pendente** da conexão. Quem for chamar `av.*` (`stats`, `collect`, `analyze`) deve commitar a própria escrita antes da chamada, para não gravar pela metade algo que ainda dependia de confirmação.
 
 ## Telegram

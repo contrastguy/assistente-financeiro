@@ -238,8 +238,15 @@ def test_e7_note_counts_one_call_blocks_the_day_and_is_not_cached(tmp_path, conn
 DAILY_NOTE = ("We have detected your API key as chave-de-teste-123 and our standard API rate limit "
               "is 25 requests per day. Please subscribe to any of the premium plans at "
               "https://www.alphavantage.co/premium/ to instantly remove all daily rate limits.")
+# aviso real de rajada, como aparece em relatos públicos (beancount/beanprice#124 e
+# maxbaun/stock-ticker-challenge#31); os trechos entre as partes citadas foram completados aqui
 BURST_NOTE = ("Thank you for using Alpha Vantage! Please consider spreading out your free API requests "
-              "more sparingly (1 request per second). You may subscribe to any of the premium plans.")
+              "more sparingly (1 request per second). You may subscribe to any of the premium plans at "
+              "https://www.alphavantage.co/premium/ to lift the free key rate limit (25 requests per "
+              "day), raise the per-second burst limit, and enable all the premium endpoints we offer.")
+SHORT_BURST_NOTE = ("Thank you for using Alpha Vantage! Please consider spreading out your free API "
+                    "requests more sparingly (1 request per second). You may subscribe to any of the "
+                    "premium plans.")
 PREMIUM_NOTE = ("Thank you for using Alpha Vantage! The outputsize=full parameter value is a premium "
                 "feature for the TIME_SERIES_DAILY endpoint. You may subscribe to any of the premium plans.")
 
@@ -248,7 +255,9 @@ PREMIUM_NOTE = ("Thank you for using Alpha Vantage! The outputsize=full paramete
     (DAILY_NOTE, "diario"),
     ("Our standard API call frequency is 25 REQUESTS PER DAY.", "diario"),
     ("Daily limit reached.", "diario"),
-    (BURST_NOTE, "rajada"),
+    (BURST_NOTE, "rajada"),                                      # real: cita "25 requests per day"
+    (SHORT_BURST_NOTE, "rajada"),
+    ("Raise the PER-SECOND limit.", "rajada"),
     ("Our standard API call frequency is 5 calls PER MINUTE.", "rajada"),
     ("Please use a higher API call frequency plan.", "rajada"),
     ("Burst detected.", "rajada"),
@@ -525,3 +534,34 @@ def test_fin_ativo_cli_shares_quota_and_cache_through_the_db(tmp_path, monkeypat
     migrate(c)
     assert quota.used(c, "alphavantage", quota.local_day(datetime.now(UTC))) == 2
     c.close()
+
+
+@pytest.mark.parametrize("text", [
+    "api_key=SEGREDO1 invalid", "apikey: SEGREDO1 invalid", "API key is SEGREDO1 invalid",
+    "your key as SEGREDO1 invalid", "We have detected your API key as SEGREDO1 invalid",
+    "api-key SEGREDO1 invalid", "KEY=SEGREDO1 invalid",
+])
+def test_b1_redact_key_hint_variants(text):
+    out = av._redact(text, None)
+    assert "SEGREDO1" not in out and "<chave>" in out and out.endswith("invalid")
+
+
+def test_b2_stop_names_the_missing_tickers_and_serves_the_rest_from_cache(conn):
+    clock = Clock()
+    client(FakeHttp(), conn, clock=clock).stats("QQQ", "QQQ")        # QQQ já tem cache válido
+    http = FakeHttp([daily_payload(), weekly_payload(), {"Note": BURST_NOTE}])
+    body, _ = av.analyze(["IVV", "SPY", "QQQ", "PETR4"], client(http, conn, clock=clock))
+    assert len(http.calls) == 3                                      # IVV (2) + SPY (rajada)
+    assert "IVV (USD)" in body and "QQQ (USD)" in body and "SPY (USD)" not in body
+    assert ("Não consegui consultar a bolsa: muitas consultas seguidas, tente de novo em instantes."
+            " Ficaram sem consulta: SPY, PETR4.") in body
+    assert not quota.is_exhausted(conn, DAY)
+
+
+def test_b2_daily_limit_also_serves_cache_without_calling(conn):
+    clock = Clock()
+    client(FakeHttp(), conn, clock=clock).stats("SPY", "SPY")
+    http = FakeHttp([{"Note": "25 requests per day"}])
+    body, _ = av.analyze(["IVV", "SPY"], client(http, conn, clock=clock))
+    assert len(http.calls) == 1 and "SPY (USD)" in body
+    assert "Ficaram sem consulta: IVV." in body and quota.is_exhausted(conn, DAY)
