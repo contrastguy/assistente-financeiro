@@ -39,6 +39,17 @@ CACHE_KEEP = timedelta(days=30)      # linha de cache mais velha que isso é apa
 MAX_WAIT_S = 10.0                    # espera total pelo intervalo antes de desistir
 MAX_TICKERS = 3
 LIMIT_TEXT = "limite diário da fonte atingido, volto amanhã"
+BUSY_TEXT = "muitas consultas seguidas, tente de novo em instantes"
+PREMIUM_TEXT = "essa consulta não está disponível na chave grátis"
+NOTICE_LOG_CHARS = 80
+# Avisos `Note`/`Information` da fonte, do mais restritivo para o menos. O aviso de limite diário
+# costuma citar os planos premium e o de rajada também: por isso a ordem é diário > rajada > premium.
+# "daily" só como palavra solta: "TIME_SERIES_DAILY" (nome da função no aviso de premium) não conta.
+_NOTICE_DAILY = re.compile(r"per day|(?<![a-z_])daily\b")
+_NOTICE_BUSY = re.compile(r"per minute|per second|higher api call frequency|spreading out|burst")
+_NOTICE_PREMIUM = re.compile(r"premium")
+_URL = re.compile(r"https?://\S+")
+_KEY_HINT = re.compile(r"(api ?key)(\s+as|\s*[=:])?\s*\S+", re.IGNORECASE)
 _B3 = re.compile(r"^[A-Z]{4}\d{1,2}[A-Z]?$")          # PETR4, BOVA11, TAEE11, KNRI11, SANB3F
 _ANY = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,11}$")    # AAPL, BRK-B, IVV, PETR4.SAO
 
@@ -54,7 +65,20 @@ class NoKey(MarketDataError):
 
 
 class LimitReached(MarketDataError):
-    pass
+    """Sem cota hoje. `category`: "cota" (teto do banco), "diario" ou "desconhecido" (aviso da
+    fonte que esgota o dia)."""
+
+    def __init__(self, message: str = LIMIT_TEXT, category: str = "cota"):
+        super().__init__(message)
+        self.category = category
+
+
+class Busy(MarketDataError):
+    """Aviso de rajada (por segundo/minuto): passageiro, não esgota o dia."""
+
+
+class PremiumOnly(MarketDataError):
+    """Consulta que a chave grátis não cobre: vale só para esse ticker/função."""
 
 
 @dataclass(frozen=True)
@@ -136,11 +160,45 @@ def _series(payload: dict, key: str) -> list[Bar]:
     return out
 
 
-def parse(raw: bytes, key: str) -> list[Bar]:
+def _redact(text: str, secret: str | None) -> str:
+    """Trecho de aviso que pode ir para o log: sem a chave, sem URL e cortado."""
+    if secret:
+        text = text.replace(secret, "<chave>")
+    text = _KEY_HINT.sub(r"\1 <chave>", _URL.sub("<url>", text))
+    return " ".join(text.split())[:NOTICE_LOG_CHARS]
+
+
+def classify_notice(text: str) -> str:
+    """"diario" | "rajada" | "premium" | "desconhecido" (sem diferenciar maiúsculas)."""
+    low = text.lower()
+    if _NOTICE_DAILY.search(low):
+        return "diario"
+    if _NOTICE_BUSY.search(low):
+        return "rajada"
+    if _NOTICE_PREMIUM.search(low):
+        return "premium"
+    return "desconhecido"
+
+
+def _notice_error(payload: dict, secret: str | None) -> MarketDataError:
+    text = " ".join(str(payload[k]) for k in ("Note", "Information") if k in payload)
+    category = classify_notice(text)
+    if category == "rajada":
+        return Busy(BUSY_TEXT)
+    if category == "premium":
+        return PremiumOnly(PREMIUM_TEXT)
+    if category == "desconhecido":   # conservador: esgota o dia, mas deixa rastro para ajustar
+        log.warning("Alpha Vantage: aviso desconhecido tratado como limite diário: %s",
+                    _redact(text, secret))
+    return LimitReached(LIMIT_TEXT, category)
+
+
+def parse(raw: bytes, key: str, secret: str | None = None) -> list[Bar]:
     """Série ordenada (antiga -> nova). LimitReached/MarketDataError nas respostas de erro.
 
-    Qualquer `Note` ou `Information` (aviso de limite por dia, de rajada ou de plano) vale como
-    cota esgotada, mesmo que venha junto com preços: o dado não é confiável e não entra no cache."""
+    `Note`/`Information` nunca vira dado (nem com preços junto, nem no cache). Pelo texto:
+    limite diário ou texto desconhecido -> LimitReached (esgota o dia); rajada -> Busy;
+    consulta premium -> PremiumOnly. `secret` (a chave) só serve para tirá-la do log."""
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -150,7 +208,7 @@ def parse(raw: bytes, key: str) -> list[Bar]:
     if "Error Message" in payload:
         raise MarketDataError("ticker não encontrado na Alpha Vantage")
     if "Note" in payload or "Information" in payload:
-        raise LimitReached(LIMIT_TEXT)
+        raise _notice_error(payload, secret)
     bars = _series(payload, key)
     if not bars:
         raise MarketDataError("a Alpha Vantage não devolveu preços para esse ticker")
@@ -254,6 +312,8 @@ class Client:
             return None
         try:
             age = self._utc() - datetime.fromisoformat(row[0])
+            # idade negativa = fetched_at no futuro (o relógio do PC voltou): descarta e busca de
+            # novo, como o carimbo do intervalo em quota.acquire; a nova linha sobrescreve esta
             if not timedelta(0) <= age < self._ttl(function, symbol):
                 return None
             bars = [Bar(str(d), float(c)) for d, c in json.loads(row[1])["bars"]]
@@ -280,7 +340,11 @@ class Client:
             log.warning("não gravei o cache da Alpha Vantage (%s)", type(err).__name__)
 
     def _slot(self, function: str, symbol: str) -> None:
-        """Espera o intervalo (fora do banco, sem trava) e reserva a cota. Levanta se não há cota."""
+        """Espera o intervalo (fora do banco, sem trava) e reserva a cota. Levanta se não há cota.
+
+        Custo: chamadas seguidas esperam `quota.MIN_INTERVAL_S` (1,5 s) entre si, de qualquer
+        processo; 3 ativos sem cache = 6 chamadas = ~7,5 s. Se a espera somar `MAX_WAIT_S` (10 s)
+        sem liberar (outro processo chamando sem parar), desiste com "muitas consultas seguidas"."""
         waited = 0.0
         while True:
             try:
@@ -314,20 +378,29 @@ class Client:
             self._log(function, symbol, "cache")
             return hit
         self._slot(function, symbol)
+        params = {"function": function, "symbol": symbol, **extra, "apikey": self._key}
+        # o try envolve SÓ o HTTP: qualquer exceção dele pode trazer a URL, e a URL traz a chave.
+        # Erro no parse/cálculo (bug) não passa por aqui e sobe como é.
         try:
-            raw = self._http({"function": function, "symbol": symbol, **extra, "apikey": self._key})
+            raw = self._http(params)
         except MarketDataError:
             self._log(function, symbol, "falhou")
             raise
-        except Exception as err:   # a mensagem pode trazer a URL, e a URL traz a chave
+        except Exception as err:
             self._log(function, symbol, "falhou")
             log.warning("Alpha Vantage: erro %s no HTTP", type(err).__name__)
             raise MarketDataError("a Alpha Vantage não respondeu") from None
         try:
-            bars = parse(raw, series_key)
-        except LimitReached:
+            bars = parse(raw, series_key, self._key)
+        except LimitReached as err:   # a chamada reservada já contou
             self._exhaust()
-            self._log(function, symbol, "esgotado")
+            self._log(function, symbol, f"esgotado-{err.category}")
+            raise
+        except Busy:
+            self._log(function, symbol, "rajada")
+            raise
+        except PremiumOnly:
+            self._log(function, symbol, "premium")
             raise
         except MarketDataError:
             self._log(function, symbol, "erro")
@@ -401,7 +474,7 @@ def collect(tickers: list[str], client: Client) -> tuple[list[AssetStats], list[
             continue
         try:
             stats.append(client.stats(*norm))
-        except (NoKey, LimitReached) as err:
+        except (NoKey, LimitReached, Busy) as err:   # rajada: não insiste nos outros agora
             errors.append(f"Não consegui consultar a bolsa: {err}.")
             break
         except MarketDataError as err:

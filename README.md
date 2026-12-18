@@ -79,6 +79,16 @@ No fim de cada coleta o `run-sync` roda `fin backup --diario`: 1 cópia por dia 
 - Para restaurar: pare o bot e a tarefa, copie o `fin-AAAA-MM-DD.db` escolhido sobre o `fin.db` (apague `fin.db-wal` e `fin.db-shm` antes) e rode `fin status`. Faça isso com o **mesmo usuário do Windows que roda a tarefa agendada** ou num **prompt elevado** (Administrador): quando o `fin backup` cria a pasta, só esse usuário, SYSTEM e Administradores têm acesso a ela.
 - Estado do backup em JSON: `fin backup --json` (chave `backup`). O `fin status --json` também traz essa chave, mas em cada conexão: sem nenhuma conexão a lista vem vazia, sem o estado do backup.
 
+### Alpha Vantage (`fin ativo` e o chat)
+
+Cotação e desempenho de ações, ETFs e FIIs (`ALPHAVANTAGE_API_KEY` ou `ALPHAVANTAGE_API_KEY_FILE`). Cota, intervalo e cache ficam no banco (`market/quota.py`), divididos entre o bot e o `fin ativo`.
+
+- **Cota:** 22 chamadas por dia (data de São Paulo) das 25 da chave grátis; os agentes usam no máximo 8. Cada ativo sem cache gasta 2 chamadas (diária e semanal).
+- **Intervalo:** 1,5 s entre chamadas de qualquer processo, então 3 ativos sem cache levam ~7,5 s. Depois de 10 s de espera somada a consulta desiste com "muitas consultas seguidas".
+- **Cache:** série diária vale 6 h; semanal, 7 dias para ativo dos EUA e 6 h para a B3. Linha com data no futuro (relógio do PC voltou) é descartada e buscada de novo.
+- **Avisos da fonte:** limite diário (ou aviso desconhecido) encerra as consultas do dia; aviso de rajada e de consulta premium não encerram. Nenhum aviso entra no cache, e a chamada conta mesmo assim.
+- **Para quem mexe no código:** reservar a cota **commita qualquer escrita pendente** da conexão. Quem for chamar `av.*` (`stats`, `collect`, `analyze`) deve commitar a própria escrita antes da chamada, para não gravar pela metade algo que ainda dependia de confirmação.
+
 ## Telegram
 
 Bot do Telegram e Vigia (avisos do que é novo): `fin bot`, `fin vigia`, `fin telegram-chat-id` e a tarefa agendada `fin-bot`. Passo a passo em [docs/telegram.md](docs/telegram.md). Conversa livre com a IA, `/orcamento` e `fin ask` (E2): seção 7 do mesmo roteiro. Dados de mercado, comparador de renda fixa, metas, "e se", reserva, parcelas e cartão adicional (E3): seção 8. Fechamento mensal com gráficos e `/fechamento` (E4): seção 9. Arquivos enviados ao bot (OFX, PDF, foto, CSV, XLSX, TXT): seção 12.

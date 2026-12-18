@@ -30,7 +30,10 @@ PROVIDER = "alphavantage"
 TOTAL_LIMIT = 22
 BUCKET_LIMITS = {"agents": 8, "user": TOTAL_LIMIT}
 _LIMITS = {PROVIDER: (TOTAL_LIMIT, BUCKET_LIMITS)}
-MIN_INTERVAL_S = 1.5          # a chave grátis aceita 1 chamada por segundo; sobra meio segundo
+# A chave grátis aceita 1 chamada por segundo; sobra meio segundo. Custo: consultas seguidas
+# esperam 1,5 s entre si (3 ativos sem cache = 6 chamadas = ~7,5 s). O Client desiste depois de
+# 10 s de espera somada (alphavantage.MAX_WAIT_S).
+MIN_INTERVAL_S = 1.5
 LAST_CALL_KEY = "av_last_call_at"
 EXHAUSTED_PREFIX = "av_exhausted:"
 KEEP_DAYS = 30

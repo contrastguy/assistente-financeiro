@@ -120,9 +120,12 @@ def test_parse_errors_are_safe_messages():
         av.parse(b"<html>", "Weekly Time Series")
 
 
-def test_parse_note_with_prices_is_still_exhausted():
-    payload = {**weekly_payload(weeks=5), "Information": "premium endpoint"}
+def test_parse_note_with_prices_still_wins_over_the_prices():
+    payload = {**weekly_payload(weeks=5), "Note": "25 requests per day"}
     with pytest.raises(av.LimitReached):
+        av.parse(json.dumps(payload).encode(), "Weekly Time Series")
+    payload = {**weekly_payload(weeks=5), "Information": "premium endpoint"}
+    with pytest.raises(av.PremiumOnly):
         av.parse(json.dumps(payload).encode(), "Weekly Time Series")
 
 
@@ -232,13 +235,89 @@ def test_e7_note_counts_one_call_blocks_the_day_and_is_not_cached(tmp_path, conn
     assert client(http, conn, clock=clock).stats("IVV", "IVV").ticker == "IVV"
 
 
-def test_e7_burst_information_is_also_exhausted_no_retry(conn):
-    burst = {"Information": "Please consider spreading out your free API requests (1 request per second)."}
-    http = FakeHttp([burst])
+DAILY_NOTE = ("We have detected your API key as chave-de-teste-123 and our standard API rate limit "
+              "is 25 requests per day. Please subscribe to any of the premium plans at "
+              "https://www.alphavantage.co/premium/ to instantly remove all daily rate limits.")
+BURST_NOTE = ("Thank you for using Alpha Vantage! Please consider spreading out your free API requests "
+              "more sparingly (1 request per second). You may subscribe to any of the premium plans.")
+PREMIUM_NOTE = ("Thank you for using Alpha Vantage! The outputsize=full parameter value is a premium "
+                "feature for the TIME_SERIES_DAILY endpoint. You may subscribe to any of the premium plans.")
+
+
+@pytest.mark.parametrize("text,category", [
+    (DAILY_NOTE, "diario"),
+    ("Our standard API call frequency is 25 REQUESTS PER DAY.", "diario"),
+    ("Daily limit reached.", "diario"),
+    (BURST_NOTE, "rajada"),
+    ("Our standard API call frequency is 5 calls PER MINUTE.", "rajada"),
+    ("Please use a higher API call frequency plan.", "rajada"),
+    ("Burst detected.", "rajada"),
+    (PREMIUM_NOTE, "premium"),
+    ("5 calls per minute and 500 calls per day", "diario"),      # misto: vale o mais restritivo
+    ("Something new from the API.", "desconhecido"),
+])
+def test_m1_notice_categories(text, category):
+    assert av.classify_notice(text) == category
+
+
+@pytest.mark.parametrize("note,err,msg", [
+    (BURST_NOTE, av.Busy, "muitas consultas seguidas, tente de novo em instantes"),
+    (PREMIUM_NOTE, av.PremiumOnly, "essa consulta não está disponível na chave grátis"),
+])
+def test_m1_burst_and_premium_count_the_call_but_do_not_exhaust_or_cache(conn, note, err, msg):
+    http = FakeHttp([{"Information": note}])
     clock = Clock()
-    body, _ = av.analyze(["IVV", "PETR4"], client(http, conn, clock=clock))
-    assert "limite diário da fonte atingido" in body and len(http.calls) == 1
-    assert quota.is_exhausted(conn, DAY) and cache_rows(conn) == []
+    with pytest.raises(err, match=msg):
+        client(http, conn, clock=clock).stats("IVV", "IVV")
+    assert quota.used(conn, "alphavantage", DAY) == 1             # a chamada reservada conta
+    assert not quota.is_exhausted(conn, DAY) and cache_rows(conn) == []
+    assert not conn.execute("SELECT 1 FROM app_state WHERE key LIKE 'av_exhausted:%'").fetchone()
+    assert client(http, conn, clock=clock).stats("SPY", "SPY").ticker == "SPY"   # o dia segue
+
+
+def test_m1_burst_stops_the_batch_premium_only_skips_that_ticker(conn):
+    body, _ = av.analyze(["IVV", "PETR4"], client(FakeHttp([{"Note": BURST_NOTE}]), conn))
+    assert "muitas consultas seguidas" in body and "PETR4 (BRL)" not in body
+    http = FakeHttp([{"Information": PREMIUM_NOTE}])
+    body, _ = av.analyze(["IVV", "PETR4"], client(http, conn))
+    assert "IVV: essa consulta não está disponível na chave grátis" in body and "PETR4 (BRL)" in body
+
+
+def test_m1_daily_and_mixed_notes_exhaust_the_day(conn):
+    http = FakeHttp([{"Note": "5 calls per minute and 500 calls per day"}])
+    with pytest.raises(av.LimitReached) as info:
+        client(http, conn).stats("IVV", "IVV")
+    assert info.value.category == "diario" and quota.is_exhausted(conn, DAY)
+    assert cache_rows(conn) == []
+
+
+def test_m1_unknown_notice_exhausts_and_logs_category_and_short_redacted_text(conn, caplog):
+    caplog.set_level(logging.DEBUG, logger="fin")
+    text = ("Unexpected notice for API key as " + KEY + " see https://www.alphavantage.co/query?"
+            "apikey=" + KEY + " " + "x" * 200)
+    with pytest.raises(av.LimitReached) as info:
+        client(FakeHttp([{"Information": text}]), conn).stats("IVV", "IVV")
+    assert info.value.category == "desconhecido" and quota.is_exhausted(conn, DAY)
+    assert "status=esgotado-desconhecido" in caplog.text and cache_rows(conn) == []
+    warn = next(r.getMessage() for r in caplog.records if "aviso desconhecido" in r.getMessage())
+    snippet = warn.split("limite diário: ", 1)[1]
+    assert len(snippet) <= av.NOTICE_LOG_CHARS and "Unexpected notice" in snippet
+    assert KEY not in caplog.text and "alphavantage.co" not in caplog.text
+
+
+def test_m1_daily_note_with_the_key_never_reaches_the_log(conn, caplog):
+    caplog.set_level(logging.DEBUG, logger="fin")
+    with pytest.raises(av.LimitReached):
+        client(FakeHttp([{"Note": DAILY_NOTE}]), conn).stats("IVV", "IVV")
+    assert KEY not in caplog.text and "status=esgotado-diario" in caplog.text
+
+
+def test_b1_bug_in_parse_is_not_masked_as_network_failure(conn, monkeypatch):
+    def boom(payload, key):
+        raise ZeroDivisionError("bug no parse")
+    monkeypatch.setattr(av, "_series", boom)
+    with pytest.raises(ZeroDivisionError):
+        client(FakeHttp(), conn).stats("IVV", "IVV")
 
 
 def test_error_message_counts_the_call_and_is_not_cached(conn):
