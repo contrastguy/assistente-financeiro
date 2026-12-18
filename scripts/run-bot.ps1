@@ -63,7 +63,7 @@ while ($true) {
     Remove-OldLogs
     Write-Log ("[{0}] fin bot iniciado" -f (Get-Date -Format 's'))
     # Redireciona stdout+stderr do processo filho para o log do dia.
-    & $uv run python -m fin bot 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+    & $uv run --frozen python -m fin bot 2>&1 | ForEach-Object { Write-Log ([string]$_) }
     $code = $LASTEXITCODE
     if ($code -eq 3) {
         $busy++

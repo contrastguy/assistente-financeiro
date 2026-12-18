@@ -166,6 +166,8 @@ def _send_summary(conn, client, chat_id: int, token: str, label: str) -> None:
     if biggest:
         lines.append("Maiores saídas: " + "; ".join(
             f"{format_brl(-t[2])} {clean_description(t[3], 30)}" for t in biggest))
+    if report.balance_note:
+        lines.append(f"Saldo: {report.balance_note} (ao importar).")
     lines.append("Nada foi gravado ainda.")
     client.send_message(chat_id, "\n".join(lines),
                         [[("Importar", f"fx:ok:{token}"), ("Cancelar", f"fx:no:{token}")]])
@@ -215,6 +217,8 @@ def callback(conn: sqlite3.Connection, client, chat_id: int, query: dict, now_ut
             new = report.inserted - report.duplicates
             result = (f"Importado em {label}: {new} novos, "
                       f"{report.skipped + report.duplicates} já existiam.")
+            if report.balance_note:
+                result += f"\nSaldo: {report.balance_note}."
             reply = "Importado."
     else:
         reply = "Botão inválido."

@@ -174,7 +174,16 @@ CREATE TABLE IF NOT EXISTS outbox (
     last_error TEXT,
     telegram_message_id INT,
     -- 'urgent' sai até no horário de silêncio; o resto espera (banco antigo: db._add_outbox_urgency)
-    urgency TEXT NOT NULL DEFAULT 'immediate' CHECK (urgency IN ('urgent','immediate','digest'))
+    urgency TEXT NOT NULL DEFAULT 'immediate' CHECK (urgency IN ('urgent','immediate','digest')),
+    -- E9.0 (banco antigo: db._m2): quem mandou ('vigia', 'fechamento', 'agent:<slug>', 'sistema'),
+    -- formato do texto e validade.
+    -- format: os escritores de antes da E9 gravam texto puro, então o padrão é 'text' (vale para
+    -- as linhas antigas). Quem gravar HTML tem de mandar format='html' explicitamente.
+    -- expires_at: ainda NÃO é filtrado no flush (telegram/delivery.py); entra junto com o
+    -- primeiro escritor que preencher a coluna.
+    source TEXT,
+    format TEXT NOT NULL DEFAULT 'text' CHECK (format IN ('text','html')),
+    expires_at TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -206,9 +215,12 @@ CREATE TABLE IF NOT EXISTS budget_overrides (
 
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('set_budget','clear_budget','add_category_rule','add_watch_rule',
-                                  'set_account_share','set_goal','remove_goal','set_card_share',
-                                  'add_transaction')),
+    -- Sem CHECK desde a migração 2 (db._m2): o tipo é validado no código (chat/proposals.py).
+    -- Tipos de antes da E9: set_budget, clear_budget, add_category_rule, add_watch_rule,
+    -- set_account_share, set_goal, remove_goal, set_card_share, add_transaction.
+    -- Não tirar "add_transaction" deste comentário: o código de antes da E9 procura esse texto no
+    -- DDL e, sem ele, recriaria a tabela (importa num rollback).
+    kind TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','applied','cancelled','expired')),
@@ -379,4 +391,37 @@ CREATE TABLE IF NOT EXISTS market_quotes (
     date TEXT NOT NULL,            -- pregão (AAAA-MM-DD)
     close_cents INT NOT NULL CHECK (close_cents > 0),
     fetched_at TEXT NOT NULL
+) STRICT;
+
+-- E9.0 (migração 2, db._m2): saldo diário por conta, cota/cache de APIs e "Ver detalhes" persistente.
+-- O DDL abaixo é a fonte única: _m2 lê estes CREATE daqui para o banco que já existe.
+CREATE TABLE IF NOT EXISTS account_snapshots (
+    account_id INT NOT NULL REFERENCES accounts(id),
+    date TEXT NOT NULL,                 -- AAAA-MM-DD local
+    balance_cents INT NOT NULL,
+    captured_at TEXT NOT NULL,          -- UTC ISO
+    source TEXT NOT NULL CHECK (source IN ('pluggy','ofx')),
+    PRIMARY KEY (account_id, date)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS api_quota (
+    provider TEXT NOT NULL,
+    day TEXT NOT NULL,                  -- AAAA-MM-DD, data local de São Paulo
+    bucket TEXT NOT NULL CHECK (bucket IN ('user','agents')),
+    calls INT NOT NULL DEFAULT 0 CHECK (calls >= 0),
+    PRIMARY KEY (provider, day, bucket)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS api_cache (
+    provider TEXT NOT NULL,
+    cache_key TEXT NOT NULL,            -- função + ticker, nunca a chave da API
+    fetched_at TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY (provider, cache_key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS message_details (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
 ) STRICT;

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from fin.chat import history, proposals
 from fin.config import TelegramSettings
 from fin.db import connect, migrate
+from fin.ops import heartbeat
 from fin.telegram.client import TelegramClient, TelegramError
 from fin.report import service as report_service
 from fin.telegram.delivery import build_digest, flush_outbox
@@ -44,14 +45,23 @@ def _write_offset(conn, offset: int) -> None:
 
 def bot_iteration(conn, client, chat_id: int, now_utc: datetime,
                   cfg: VigiaConfig = VigiaConfig(), poll_timeout: int = 25, ai=None,
-                  market=None, transcriber=None, pdf_passwords: Sequence[str] = ()) -> None:
-    """Uma rodada: busca updates, trata cada um, avança o offset e entrega a outbox.
+                  market=None, transcriber=None, pdf_passwords: Sequence[str] = (),
+                  catchup: heartbeat.Catchup | None = None) -> None:
+    """Uma rodada: batimento e catch-up, updates, offset e entrega da outbox.
 
     Update com erro inesperado é descartado (rollback) e pulado: o offset avança mesmo assim,
     para não travar o bot. `TelegramError` do get_updates propaga para o laço.
     Nenhuma escrita fica pendente durante chamada HTTP: commit antes de cada uma.
     """
     today = now_utc.astimezone(_TZ).date()
+    try:  # batimento (1x/min) e catch-up do fin-sync: nunca derrubam a rodada
+        heartbeat.beat(conn, now_utc)
+        if catchup is not None:
+            heartbeat.maybe_catchup(conn, now_utc, catchup.runner,
+                                    sync_running=catchup.sync_running, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        log.error("batimento/catch-up falhou: %s", type(exc).__name__)
     proposals.expire_due(conn, now_utc)  # propostas vencidas (24 h) deixam de valer
     history.purge_old(conn, now_utc)  # conversa guardada por 30 dias
     conn.commit()
@@ -86,12 +96,16 @@ def run_bot(settings: TelegramSettings, client=None,
             clock: Callable[[], datetime] = _utc_now,
             sleep: Callable[[float], None] = time.sleep,
             max_iterations: int | None = None, ai=None, market=None,
-            transcriber=None, pdf_passwords: Sequence[str] = ()) -> None:
+            transcriber=None, pdf_passwords: Sequence[str] = (),
+            catchup: heartbeat.Catchup | None = None) -> None:
     """Laço infinito (ou `max_iterations` rodadas).
 
     Qualquer erro de uma rodada (API do Telegram, SQLite travado pelo sync, inesperado) vira
     rollback, log sem token nem conteúdo e backoff; o laço segue. Ctrl+C (KeyboardInterrupt)
     encerra. A migração roda dentro do laço para sobreviver a um lock já no logon.
+    Logo depois dela, uma vez por subida, `heartbeat.on_start` enfileira o "voltei" (se o bot
+    ficou fora mais de 30 min). Banco travado ali repete na próxima rodada; outro erro só vira
+    log, para um bug no aviso nunca impedir o bot de subir.
     """
     logging.getLogger("httpx").setLevel(logging.WARNING)  # a URL do httpx contém o token
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -100,6 +114,7 @@ def run_bot(settings: TelegramSettings, client=None,
     try:
         conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_MS)}")
         migrated = False
+        announced = False
         backoff = _BACKOFF_MIN
         done = 0
         while max_iterations is None or done < max_iterations:
@@ -108,8 +123,17 @@ def run_bot(settings: TelegramSettings, client=None,
                 if not migrated:
                     migrate(conn)
                     migrated = True
+                if not announced:
+                    try:
+                        heartbeat.on_start(conn, clock())
+                    except sqlite3.Error:
+                        raise  # banco ocupado: tenta de novo na próxima rodada
+                    except Exception as exc:  # noqa: BLE001
+                        log.error("aviso de volta falhou: %s", type(exc).__name__)
+                    announced = True
                 bot_iteration(conn, client, settings.chat_id, clock(), ai=ai, market=market,
-                              transcriber=transcriber, pdf_passwords=pdf_passwords)
+                              transcriber=transcriber, pdf_passwords=pdf_passwords,
+                              catchup=catchup)
             except TelegramError as err:  # o texto do TelegramError não tem token
                 wait = err.retry_after or backoff
                 log.error("erro do Telegram (%s); nova tentativa em %ss", err, wait)

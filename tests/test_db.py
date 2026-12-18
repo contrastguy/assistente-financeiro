@@ -100,7 +100,7 @@ def test_e2_constraints(conn):
         conn.execute("insert into budget_overrides values ('x', -1, 'now')")
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("insert into proposals(kind, payload_json, summary, status, created_at,"
-                     " expires_at) values ('nope','{}','s','pending','a','b')")
+                     " expires_at) values (NULL,'{}','s','pending','a','b')")  # tipo: só no código
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("insert into proposals(kind, payload_json, summary, status, created_at,"
                      " expires_at) values ('set_budget','{}','s','weird','a','b')")

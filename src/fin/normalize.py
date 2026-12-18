@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
-_TZ = ZoneInfo("America/Sao_Paulo")
+LOCAL_TZ = _TZ = ZoneInfo("America/Sao_Paulo")
 
 
 def to_cents(value: float | str | int | None) -> int | None:

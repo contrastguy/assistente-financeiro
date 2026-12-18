@@ -83,6 +83,9 @@ _SKIP_LABELS = (  # chave de stats -> (singular, plural)
     ("investimentos_ignorados", "investimento ignorado", "investimentos ignorados"),
     ("movimentacoes_ignoradas", "movimentação de investimento ignorada",
      "movimentações de investimento ignoradas"),
+    ("fotos_saldo_ignoradas",
+     "foto de saldo ignorada (o dia já tinha uma foto lida mais tarde; ficou ela)",
+     "fotos de saldo ignoradas (o dia já tinha fotos lidas mais tarde; ficaram elas)"),
 )
 
 
@@ -93,7 +96,8 @@ def _skips_text(stats: dict[str, int]) -> str:
 
 
 def _collect(conn: sqlite3.Connection, client, item: dict, today: date, now: str) -> str:
-    ids = sync_accounts(conn, client, item, now)
+    stats: dict[str, int] = {}
+    ids = sync_accounts(conn, client, item, now, today, stats=stats)
     accounts = [
         tuple(conn.execute("SELECT id, pluggy_account_id, type FROM accounts WHERE id=?",
                            (i,)).fetchone())
@@ -102,8 +106,7 @@ def _collect(conn: sqlite3.Connection, client, item: dict, today: date, now: str
     accounts = [a for a in accounts if a[1] is not None]
     bills = sum(sync_bills(conn, client, acc_id, pid)
                 for acc_id, pid, typ in accounts if typ == "CREDIT")  # R2
-    stats: dict[str, int] = {}
-    txs = sum(sync_transactions(conn, client, acc_id, pid, item["id"], today, now, stats=stats)
+    txs =sum(sync_transactions(conn, client, acc_id, pid, item["id"], today, now, stats=stats)
               for acc_id, pid, _ in accounts)
     invs = sync_investments(conn, client, item, today, now, stats=stats)
     return (f"{len(ids)} contas, {bills} faturas, {txs} transações, "

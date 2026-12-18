@@ -22,8 +22,8 @@ import typer
 
 from fin import queries
 from fin.categories import add_rule, list_rules
-from fin.config import (ConfigError, Settings, load_db_path, load_pdf_passwords, load_settings,
-                        load_telegram_settings, load_telegram_token)
+from fin.config import (ConfigError, Settings, load_backup_dir, load_db_path, load_pdf_passwords,
+                        load_settings, load_telegram_settings, load_telegram_token)
 from fin.db import connect, migrate
 from fin.fmt import br_date, format_brl
 from fin.normalize import local_date
@@ -157,10 +157,22 @@ def sync(json_out: JsonOpt = False) -> None:
 @app.command()
 def vigia(json_out: JsonOpt = False) -> None:
     """Roda o Vigia: detecta o que é novo e enfileira os avisos (não envia nada)."""
+    from fin.ops.backup import check_stale
     from fin.vigia.runner import run_vigia
     with _errors(), _open(load_db_path()) as conn:
-        report = run_vigia(conn, _now_utc())
+        now = _now_utc()
+        report = run_vigia(conn, now)
         conn.commit()
+        # backup parado: o vigia roda mesmo quando `fin backup` não roda ou falha antes
+        try:
+            stale_warned = check_stale(conn, now)
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            stale_warned = False
+            typer.echo(f"AVISO não deu para conferir o backup: {type(exc).__name__}", err=True)
+    if stale_warned and not json_out:
+        typer.echo("AVISO backup parado há mais de 48 h: aviso enfileirado.")
     if json_out:
         _print_json(asdict(report))
     elif report.baseline:
@@ -178,6 +190,7 @@ def bot() -> None:
     from fin import stt
     from fin.chat.claude_cli import ClaudeCli
     from fin.market.refresh import daily_job as market_job
+    from fin.ops import heartbeat
     from fin.telegram.bot import run_bot
     with _errors(), _single_instance(load_db_path(), "bot", "o bot"):
         settings = load_telegram_settings()
@@ -189,8 +202,11 @@ def bot() -> None:
             logging.getLogger("fin.bot").warning(
                 "áudio desligado: rode `fin audio --instalar` e reinicie o bot")
         try:
+            # catch-up do fin-sync após 26 h sem coleta boa: dispara a tarefa agendada
+            catchup = heartbeat.Catchup(runner=heartbeat.schtasks_runner(),
+                                        sync_running=lambda: heartbeat.sync_running(settings.db_path))
             run_bot(settings, ai=ClaudeCli(), market=market_job, transcriber=transcriber,
-                    pdf_passwords=load_pdf_passwords())
+                    pdf_passwords=load_pdf_passwords(), catchup=catchup)
         except KeyboardInterrupt:
             typer.echo("Bot encerrado.", err=True)
 
@@ -256,7 +272,8 @@ def ativo(
     if not 1 <= len(tickers) <= av.MAX_TICKERS:
         typer.echo(f"Erro: informe de 1 a {av.MAX_TICKERS} tickers.", err=True)
         raise typer.Exit(1)
-    body, premises = av.analyze(tickers)
+    with _errors(), _open(load_db_path()) as conn:   # cota e cache no banco, os mesmos do bot
+        body, premises = av.analyze(tickers, av.default_client(conn, "user"))
     typer.echo(body + (f"\n\n{premises}" if premises else ""))
 
 
@@ -456,13 +473,18 @@ def telegram_chat_id() -> None:
 @app.command()
 def status(json_out: JsonOpt = False) -> None:
     """Saúde de cada conexão, validade do consentimento e último sync bem-sucedido."""
+    from fin.ops.backup import backup_status, describe
     with _errors(), _open(load_db_path()) as conn:
         rows = queries.status(conn)
         active = {r[0] for r in conn.execute("SELECT id FROM items WHERE active=1")}
         warnings = queries.renewal_warnings(conn, _today())
+        now = _now_utc()
+        backup_lines = describe(conn, now)
+        backup_state = backup_status(conn, now)
     for r in rows:
         r["active"] = r["item_id"] in active
         r["renewal_warnings"] = [w for w in warnings if w["item_id"] == r["item_id"]]
+        r["backup"] = backup_state  # aditivo: o JSON continua uma lista de conexões
     if json_out:
         _print_json(rows)
     else:
@@ -477,9 +499,75 @@ def status(json_out: JsonOpt = False) -> None:
                        f"  Atualizado no banco: {_br_datetime(r['last_updated_at'])}")
         for w in warnings:
             typer.echo(f"AVISO {w['message']}")
+        typer.echo(backup_lines[0])
+        for line in backup_lines[1:]:
+            typer.echo(f"AVISO {line}")
     # item inativo (removido/renovado) não alarma: o ERRO dele ficou no passado
     if any(r["active"] and r["health_level"] == "ERRO" for r in rows):
         raise typer.Exit(1)
+
+
+@app.command()
+def backup(
+    diario: Annotated[bool, typer.Option(
+        "--diario", help="Faz o backup do dia, se ainda não foi feito (é o que o run-sync faz).")] = False,
+    destino: Annotated[Path | None, typer.Option(
+        "--destino", help="Pasta dos backups, caminho absoluto (padrão: FIN_BACKUP_DIR ou"
+                          " E:\\Backups\\fin).")] = None,
+    novo_disco: Annotated[bool, typer.Option(
+        "--novo-disco", help="Com --diario: aceita disco/pasta nova (troca o marcador do backup).")] = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Backup do banco pela API do SQLite, 1 por dia, retenção 7 diários + 4 semanais.
+
+    Sem `--diario` só mostra o último backup. Disco ausente, cheio ou trocado não é erro do
+    comando (sai com 0): fica em `backup_error`, aparece no `fin status` e vira no máximo 1
+    aviso por semana. RPO de até ~24 h (1 cópia por dia).
+    """
+    from fin.ops import backup as ops
+    with _errors():
+        if destino is not None and not destino.is_absolute():
+            raise ValueError("--destino tem de ser um caminho absoluto (ex.: E:\\Backups\\fin)")
+        if novo_disco and not diario:
+            raise ValueError("--novo-disco só vale junto com --diario")
+        db_path = load_db_path()
+        dest = destino or load_backup_dir()
+        with _open(db_path):  # migra antes, como os outros comandos
+            pass
+        result = (ops.daily_backup(db_path, dest, _today(), now_utc=_now_utc(), new_volume=novo_disco)
+                  if diario else None)
+        with _open(db_path) as conn:
+            lines = ops.describe(conn, _now_utc())
+            state = ops.backup_status(conn, _now_utc())
+    if json_out:
+        # "backup": o mesmo estado de `fin status --json`, que vem vazio quando não há conexão
+        data: dict[str, Any] = {"destino": str(dest), "estado": lines, "backup": state}
+        if result is not None:
+            data.update(asdict(result), path=str(result.path) if result.path else None)
+        return _print_json(data)
+    if result is None:
+        typer.echo(f"Pasta: {dest}")
+    elif result.status == "ok":
+        busy = " (checkpoint ocupado; o WAL foi copiado pela API)" if result.checkpoint_busy else ""
+        typer.echo(f"Backup de hoje gravado: {result.path}{busy}")
+    elif result.status == "ja_feito":
+        typer.echo(f"O backup de hoje já existe: {result.path}")
+    else:
+        if not result.state_saved:
+            aviso = "o estado não foi gravado no banco e nenhum aviso foi enfileirado; detalhe no log"
+        elif result.warned:
+            aviso = "aviso enfileirado"
+        else:
+            aviso = "já avisado nesta semana"
+        typer.echo(f"AVISO o backup de hoje falhou: {result.error} ({aviso}; o sync não é afetado)")
+    if result is not None and result.pruned:
+        typer.echo(f"Retenção: {len(result.pruned)} arquivo(s) antigo(s) apagado(s).")
+    for note in result.notes if result is not None else []:
+        typer.echo(f"Nota: {note}")
+    if result is not None and result.status != "falhou" and not result.state_saved:
+        typer.echo("AVISO o estado do backup não foi gravado no banco (travado); detalhe no log.")
+    for line in lines:
+        typer.echo(line)
 
 
 @app.command()
@@ -497,6 +585,112 @@ def saldo(json_out: JsonOpt = False) -> None:
             line += (f"  limite disponível {format_brl(r['available_limit_cents'])}"
                      f" de {format_brl(r['credit_limit_cents'])}")
         typer.echo(line)
+
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _balance_label(r: dict) -> str:
+    """Rótulo curto de como o número foi obtido; os detalhes vão nos avisos abaixo da linha."""
+    src, when = r.get("source"), r.get("captured_at_local")
+    if src == "foto":
+        if r.get("captured_at_local") is None and r.get("captured_at") is None:
+            return "foto do dia (sem hora)"
+        hour = f", {when[11:]}" if when else ", sem hora"
+        if when and when[11:] >= "23:59":
+            kind = "extrato OFX do fim do dia" if r.get("origin") == "ofx" else "captura do fim do dia"
+        else:
+            kind = "extrato OFX do dia" if r.get("origin") == "ofx" else "captura parcial do dia"
+        if r.get("diverges"):
+            return kind + hour + ": DIVERGENTE da foto seguinte, faixa que cobre as duas"
+        return kind + hour + (": faixa de fim de dia" if r.get("range_cents") else "")
+    if src == "conferido":
+        base = "extrato OFX" if r.get("origin") == "ofx" else "captura"
+        hour = f" das {when[11:]}" if when else " sem hora"
+        return (f"RECONSTRUÍDO/CONFERIDO: {base}{hour} estreitada pela foto de"
+                f" {br_date(r['checked_with'])} (depende das transações importadas)")
+    if src == "reconstruido":
+        return "ESTIMATIVA"
+    if src == "anterior":
+        return f"saldo antigo, de {br_date(r['as_of'])} ({r['stale_days']} dia(s) antes)"
+    return "sem saldo registrado"
+
+
+def _balance_value(r: dict) -> str:
+    if r.get("balance_cents") is not None:
+        return format_brl(r["balance_cents"])
+    if r.get("range_cents"):
+        lo, hi = r["range_cents"]
+        if lo == hi:   # ponto derivado ('conferido'): não é valor lido
+            return f"{format_brl(lo)} (derivado)"
+        return f"entre {format_brl(lo)} e {format_brl(hi)}"
+    return "-"
+
+
+_SALDO_EM_NOTES = (
+    "Nenhum valor aqui é o saldo oficial do banco no fim do dia: confira no informe de"
+    " rendimentos ou no extrato antes de declarar.",
+    "Conta conjunta: o valor é o da conta inteira; declare só a sua parte.",
+)
+
+
+def _echo_balance_rows(rows: list[dict]) -> None:
+    for r in rows:
+        typer.echo(f"  {r['name']:<28} {_balance_value(r):>16}  {_balance_label(r)}")
+        if r.get("snapshot_cents") is not None and (
+                r.get("range_cents") or r.get("balance_cents") != r["snapshot_cents"]):
+            when = r.get("captured_at_local")
+            typer.echo(f"      valor lido {'às ' + when[11:] if when else '(hora não informada)'}:"
+                       f" {format_brl(r['snapshot_cents'])} (não é o saldo de fim de dia)")
+        if r.get("share_pct") == 0:
+            typer.echo("      conta marcada como não minha (peso 0%): sua parte"
+                       f" {format_brl(0)} (confirme)")
+        elif r.get("share_cents") is not None:
+            typer.echo(f"      sua parte pelo peso de gastos ({r['share_pct']}%):"
+                       f" {format_brl(r['share_cents'])} (confirme)")
+        for w in r.get("warnings") or ():
+            typer.echo(f"      - {w}")
+
+
+@app.command("saldo-em")
+def saldo_em(
+    data: Annotated[str, typer.Argument(help="Data AAAA-MM-DD (ex.: 2026-12-31).")],
+    max_dias: Annotated[int, typer.Option(
+        "--max-dias", min=0,
+        help="Distância máxima, em dias, da foto usada; além disso o valor é omitido.")
+    ] = queries.STALE_DAYS,
+    json_out: JsonOpt = False,
+) -> None:
+    """Saldo de cada conta e investimento numa data (ex.: 31/12 para o IR), com origem e avisos."""
+    with _errors():
+        if not _DATE_RE.fullmatch(data):
+            raise ValueError(f"data inválida: {data!r}; use AAAA-MM-DD.")
+        day = date.fromisoformat(data)
+        if day > _today():
+            raise ValueError(f"{br_date(data)} ainda não chegou.")
+        with _open(load_db_path()) as conn:
+            rows = queries.balances_on(conn, day, max_dias)
+            invs = queries.investments_on(conn, day, max_dias)
+    accounts = [r for r in rows if not r["is_card"]]
+    cards = [r for r in rows if r["is_card"]]
+    if json_out:
+        return _print_json({"date": data, "official": False, "max_stale_days": max_dias,
+                            "accounts": accounts, "cards": cards, "investments": invs,
+                            "notes": list(_SALDO_EM_NOTES)})
+    typer.echo(f"Saldos em {br_date(data)}")
+    typer.echo("Contas:")
+    if not accounts:
+        typer.echo("  Nenhuma conta.")
+    _echo_balance_rows(accounts)
+    if cards:
+        typer.echo("Cartões (dívida, não é saldo de conta):")
+        _echo_balance_rows(cards)
+    typer.echo("Investimentos:")
+    if not invs:
+        typer.echo("  Nenhum investimento com saldo registrado até a data.")
+    _echo_balance_rows(invs)
+    for note in _SALDO_EM_NOTES:
+        typer.echo(f"Atenção: {note}")
 
 
 @app.command()
@@ -572,6 +766,8 @@ def import_ofx_cmd(
         return _print_json(asdict(report))
     typer.echo(f"Importadas: {report.inserted}. Já existentes (ignoradas): {report.skipped}."
                f" Marcadas como duplicata: {report.duplicates}.")
+    if report.balance_note:
+        typer.echo(f"Saldo: {report.balance_note}.")
 
 
 @regra_app.command("add")

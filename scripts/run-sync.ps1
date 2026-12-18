@@ -43,7 +43,7 @@ Write-Log ("[{0}] fin sync iniciado" -f (Get-Date -Format 's'))
 $ErrorActionPreference = 'Continue'
 # Stop-ScheduledTask mata so o conhost; o vigia encerra esta arvore quando o conhost some.
 $watchdog = Start-ParentWatchdog -LogFile $log -IntervalSeconds $watchSeconds
-& $uv run python -m fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+& $uv run --frozen python -m fin sync 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 $code = $LASTEXITCODE
 Write-Log ("[{0}] fin sync terminou com codigo {1}" -f (Get-Date -Format 's'), $code)
 if ($code -eq 3) {
@@ -54,13 +54,21 @@ if ($code -eq 3) {
 
 # O vigia roda mesmo se o sync falhou (avisa o que ja esta no banco, inclusive a falha).
 Write-Log ("[{0}] fin vigia iniciado" -f (Get-Date -Format 's'))
-& $uv run python -m fin vigia 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+& $uv run --frozen python -m fin vigia 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 Write-Log ("[{0}] fin vigia terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
 
 # Fechamento mensal (E4): no 1o sync de cada mes fecha o mes passado, uma unica vez (idempotente;
 # se o PC estava desligado no dia 1, fecha no proximo logon). Guarda o relatorio e enfileira texto
 # e graficos: quem envia ao Telegram e o bot. Nao muda o codigo de saida do sync.
 Write-Log ("[{0}] fin fechamento iniciado" -f (Get-Date -Format 's'))
-& $uv run python -m fin fechamento --auto 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+& $uv run --frozen python -m fin fechamento --auto 2>&1 | ForEach-Object { Write-Log ([string]$_) }
 Write-Log ("[{0}] fin fechamento terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
+
+# Backup diario (E9.0 T3), por ultimo para levar o que o vigia e o fechamento gravaram: copia pela
+# API do SQLite (nunca Copy-Item do fin.db) para FIN_BACKUP_DIR (padrao E:\Backups\fin), 1 por dia,
+# retencao 7 diarios + 4 semanais. Disco ausente ou cheio fica em app_state.backup_error e vira no
+# maximo 1 aviso por semana. Nao muda o codigo de saida do sync.
+Write-Log ("[{0}] fin backup iniciado" -f (Get-Date -Format 's'))
+& $uv run --frozen python -m fin backup --diario 2>&1 | ForEach-Object { Write-Log ([string]$_) }
+Write-Log ("[{0}] fin backup terminou com codigo {1}" -f (Get-Date -Format 's'), $LASTEXITCODE)
 exit $code
