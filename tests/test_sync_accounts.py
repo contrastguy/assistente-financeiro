@@ -230,3 +230,13 @@ def test_snapshot_uses_given_local_day(conn, fake_client):
     upsert_item(conn, fake_client.item, OK, NOW)
     sync_accounts(conn, fake_client, fake_client.item, NOW, date(2026, 11, 8))
     assert {r[1] for r in _snapshots(conn)} == {"2026-11-08"}
+
+
+def test_ignored_pluggy_snapshot_without_stats_only_logs(conn, fake_client, caplog):
+    ids = _sync(conn, fake_client)
+    conn.execute("update account_snapshots set balance_cents = 777, source = 'ofx', captured_at = ?"
+                 " where account_id = ?", ("2026-11-08T02:00:00+00:00", ids[0]))
+    later = "2026-11-07T18:00:00"
+    with caplog.at_level("WARNING", logger="fin.sync_accounts"):
+        assert sync_accounts(conn, fake_client, fake_client.item, later) == ids
+    assert f"conta {ids[0]}: foto de saldo de 2026-11-07 ignorada" in caplog.text

@@ -274,3 +274,53 @@ def test_ofx_with_caption_also_answers_without_proposing_entries(db):
 def test_ofx_broken(db):
     c = run(db, Client(b"OFXHEADER:100\nlixo"), doc("extrato.ofx"))
     assert "OFX" in c.sent[0] and tf.PENDING == {}
+
+
+def test_ofx_card_without_balance_has_no_balance_line(db):
+    raw = s.ofx(card=True).replace(b"<LEDGERBAL><BALAMT>-100.00<DTASOF>20261130</LEDGERBAL>", b"")
+    c = run(db, Client(raw), doc("fatura.ofx"))
+    assert "Cartão C" in c.sent[0] and "Saldo:" not in c.sent[0]
+    ok = c.buttons[0][0][0]
+    c2 = run(db, Client(), press(ok[1]))
+    assert "2 novos" in c2.sent[0] and "Saldo:" not in c2.sent[0]
+
+
+def test_ofx_without_entries_or_without_accounts_is_refused(db, conn):
+    c = run(db, Client(s.ofx(txs=())), doc("extrato.ofx"))
+    assert c.sent == ["Esse OFX não tem nenhum lançamento."] and not tf.PENDING
+    db.execute("DELETE FROM accounts")
+    c = run(db, Client(s.ofx()), doc("extrato.ofx"))
+    assert c.sent[0].startswith("Ainda não há conta para receber esse OFX") and not tf.PENDING
+
+
+def test_ofx_pending_list_is_capped(db, monkeypatch):
+    monkeypatch.setattr(tf, "MAX_PENDING", 1)
+    run(db, Client(s.ofx()), doc("extrato.ofx"))
+    first = next(iter(tf.PENDING))
+    run(db, Client(s.ofx()), doc("extrato.ofx"))
+    assert len(tf.PENDING) == 1 and first not in tf.PENDING
+
+
+class Flaky(Client):
+    def answer_callback(self, callback_id, text):
+        self.answers.append(text)
+        raise TelegramError("answerCallbackQuery", 400)
+
+    def edit_message_reply_markup(self, chat_id, message_id):
+        raise TelegramError("editMessageReplyMarkup", 400)
+
+
+def test_ofx_buttons_survive_telegram_errors_and_odd_presses(db, monkeypatch, caplog):
+    c = run(db, Client(s.ofx()), doc("extrato.ofx"))
+    token = next(iter(tf.PENDING))
+    with caplog.at_level(logging.WARNING, logger="fin.telegram.files"):
+        bad = run(db, Flaky(), press(f"fx:zzz:{token}"))
+    assert bad.answers == ["Botão inválido."] and "answerCallbackQuery falhou" in caplog.text
+    monkeypatch.setattr(tf.queries, "account_labels", lambda conn: {})
+    gone = run(db, Client(), press(c.buttons[0][0][0][1]))
+    assert gone.answers == ["Essa conta não existe mais."] and tx_count(db) == 0
+    monkeypatch.undo()
+    no_id = press(c.buttons[0][0][0][1])
+    del no_id["callback_query"]["message"]["message_id"]
+    done = run(db, Client(), no_id)
+    assert tx_count(db) == 2 and done.cleared == [] and "2 novos" in done.sent[0]

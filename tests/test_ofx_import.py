@@ -374,3 +374,31 @@ def test_credit_card_statement_writes_no_snapshot(conn, tmp_path):
     report = import_ofx(conn, f, new_account_name="Cartão manual")
     assert _ofx_snaps(conn) == []
     assert report.balance == "ignorado" and "fatura de cartão" in report.balance_note
+
+
+def test_ledger_balance_without_amount_is_reported(conn, tmp_path):
+    raw = INTER.read_bytes().decode("utf-8")
+    f = tmp_path / "sem-balamt.ofx"
+    f.write_bytes(raw.replace("<BALAMT>100.50</BALAMT>", "<BALAMT></BALAMT>").encode("utf-8"))
+    report = import_ofx(conn, f, new_account_name="S")
+    assert _ofx_snaps(conn) == []
+    assert report.balance == "ignorado" and "veio sem valor (BALAMT)" in report.balance_note
+
+
+def test_card_statement_without_balance_says_nothing_about_it(conn):
+    from fin.ofx_import import Statement, _save_balance
+    st = Statement(txs=[], balance_cents=None, acct_id=None, card=True)
+    assert _save_balance(conn, st, 1) == ("sem_saldo", None)
+
+
+def test_import_time_without_timezone_is_read_as_local(conn):
+    from factories import add_account, add_item
+
+    from fin.ofx_import import Statement, _save_balance
+    add_item(conn)
+    acc = add_account(conn)
+    st = Statement(txs=[], balance_cents=12345, acct_id=None, card=False,
+                   balance_date="2026-11-05", balance_at="2026-11-05")
+    outcome, _ = _save_balance(conn, st, acc, at=datetime(2026, 11, 6, 10))
+    assert outcome != "ignorado"
+    assert _ofx_snaps(conn) == [("2026-11-05", 12345, "ofx")]

@@ -237,3 +237,21 @@ def test_skipped_counts_in_item_message(conn, fake_client):
 def test_no_skips_no_suffix(conn, fake_client):
     [res] = run_sync(conn, fake_client, [A], TODAY, NOW)
     assert "ignorad" not in res.message
+
+
+def test_malformed_item_falls_back_to_the_minimal_error_record(conn):
+    from fin.sync import _record_error
+    msg = _record_error(conn, "it-x", {"connector": {"name": "Banco X"}}, "falhou", "2026-12-17T10:00:00Z")
+    assert "falhou" in msg
+
+
+def test_failure_after_the_items_rolls_everything_back(conn, fake_client, monkeypatch):
+    import fin.sync as sync_mod
+
+    def boom(conn, account_id):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(sync_mod, "reconcile", boom)
+    with pytest.raises(RuntimeError):
+        run_sync(conn, fake_client, [fake_client.item["id"]], date(2026, 11, 7), "2026-11-07T12:00:00Z")
+    assert not conn.in_transaction
+    assert _count(conn, "SELECT count(*) FROM sync_runs") == 0

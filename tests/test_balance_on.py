@@ -295,3 +295,30 @@ def test_investments_on_latest_snapshot_stale_and_redeemed(conn):
     assert [(r["name"], r["balance_cents"]) for r in got] == [("CDB", None), ("LCI", None)]
     assert "valor omitido" in got[0]["warnings"][0]
     assert investments_on(conn, date(2026, 12, 1)) == []
+
+
+def test_same_day_pending_is_left_out_and_said(conn):
+    acc = _setup(conn)
+    _snap(conn, acc, "2026-12-31", 100000, captured_at=TS31)
+    add_tx(conn, acc, "2026-12-31", "pendente no dia", -50, status="PENDING")
+    b = balance_on(conn, acc, date(2026, 12, 31))
+    assert (b.cents, b.source) == (100000, "foto")
+    assert any("1 transação(ões) pendente(s) em 31/12/2026" in w for w in b.warnings)
+
+
+def test_balances_on_share_needs_a_single_value(conn):
+    """Peso 0% sem foto nenhuma e peso 50% com faixa (sem valor único): sem `share_cents`."""
+    add_item(conn)
+    zero = add_account(conn, "Sem foto", tail="0001")
+    half = add_account(conn, "Faixa", tail="0002")
+    _snap(conn, half, "2027-01-02", 100000)
+    add_tx(conn, half, "2027-01-02", "salario", 5000)
+    for acc, pct in ((zero, 0), (half, 50)):
+        conn.execute("INSERT INTO account_weights(account_id, weight_pct, created_at) VALUES (?, ?, 'x')",
+                     (acc, pct))
+    rows = {r["id"]: r for r in balances_on(conn, date(2026, 12, 31))}
+    assert rows[zero]["share_pct"] == 0 and rows[zero]["share_cents"] is None
+    assert rows[zero]["balance_cents"] is None
+    h = rows[half]
+    assert h["balance_cents"] is None and h["range_cents"] and h["share_pct"] == 50
+    assert h["share_cents"] is None
