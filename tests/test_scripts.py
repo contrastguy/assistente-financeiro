@@ -1,5 +1,8 @@
 """Os scripts agendados: o fechamento mensal entra no run-sync sem mexer no resto."""
+import re
 from pathlib import Path
+
+import pytest
 
 SCRIPTS = Path(__file__).parents[1] / "scripts"
 
@@ -30,3 +33,12 @@ def test_register_tasks_still_hides_the_window_with_conhost_headless():
     s = _read("register-tasks.ps1")
     assert "--headless" in s and "conhost.exe" in s
     assert "run-sync.ps1" in s and "run-bot.ps1" in s
+
+
+@pytest.mark.parametrize("name,runs", [("run-bot.ps1", 1), ("run-sync.ps1", 4)])
+def test_scheduled_scripts_run_uv_frozen_never_touching_the_lock(name, runs):
+    """E10/T6: `uv run --frozen` não resolve nem reescreve o uv.lock na hora agendada."""
+    code = [line for line in _read(name).splitlines() if not line.lstrip().startswith("#")]
+    calls = [line for line in code if re.search(r"\buv\b.*\brun\b|\$uv\s+run", line)]
+    assert len(calls) == runs
+    assert all("$uv run --frozen python -m fin " in line for line in calls)

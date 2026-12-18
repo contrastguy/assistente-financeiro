@@ -26,6 +26,7 @@ REAL_BOT_CHAIN = [
     ("pwsh.exe", r"C:\Users\M\pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "
                  r"H:\p\assistente-financeiro\scripts\run-bot.ps1"),
     ("uv.exe", r'"C:\Users\M\uv.exe" run python -m fin bot'),
+    ("uv.exe", r'"C:\Users\M\uv.exe" run --frozen python -m fin bot'),   # E9.0 T6
     ("python.exe", r'"H:\p\assistente-financeiro\.venv\Scripts\python.exe" -m fin bot'),
     ("python.exe", r'"C:\Users\M\Python312\python.exe" -m fin bot'),
 ]
@@ -41,6 +42,7 @@ NOT_THE_BOT = [
 SYNC_CHAIN = [
     ("pwsh.exe", r"pwsh.exe -NoProfile -File H:\p\scripts\run-sync.ps1"),
     ("uv.exe", r'"uv.exe" run python -m fin sync'),
+    ("uv.exe", r'"uv.exe" run --frozen python -m fin sync'),
     ("python.exe", r"python.exe -m fin vigia"),
     ("python.exe", r"python.exe -m fin fechamento --auto"),
     ("conhost.exe", r'conhost.exe --headless pwsh.exe -File "H:\p\scripts\run-sync.ps1"'),
@@ -183,7 +185,7 @@ def test_supervisor_still_restarts_after_a_crash(tmp_path):
 
 
 def test_run_sync_exits_zero_without_vigia_when_another_sync_runs(tmp_path):
-    root, marker = _fake_runtime(tmp_path, "if \"%5\"==\"sync\" (exit /b 3) else (echo %* >> \"%~dp0..\\calls.txt\")")
+    root, marker = _fake_runtime(tmp_path, "if \"%6\"==\"sync\" (exit /b 3) else (echo %* >> \"%~dp0..\\calls.txt\")")
     r = subprocess.run([PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                         str(root / "scripts" / "run-sync.ps1")], capture_output=True, text=True, timeout=60,
                        env=_env(root))

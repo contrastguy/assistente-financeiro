@@ -63,6 +63,27 @@ def test_env_drops_telegram_and_pluggy_secrets():
     assert rec.calls[0][2] == {"PATH": "x", "HOME": "h"}
 
 
+SECRETS = {"ALPHAVANTAGE_API_KEY": "av", "ALPHAVANTAGE_API_KEY_FILE": "C:/k.txt",
+           "alphavantage_api_key": "av2", "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1",
+           "PLUGGY_CLIENT_ID": "i", "PLUGGY_CLIENT_SECRET": "s", "FIN_PDF_SENHAS": "123"}
+
+
+def test_e10_no_secret_reaches_the_child_process():
+    """E10: ALPHAVANTAGE_*, TELEGRAM_*, PLUGGY_* e FIN_PDF_* nunca chegam ao `claude -p`."""
+    rec = Recorder()
+    make(rec, env={"PATH": "x", "ALPHA": "fica", "FIN_DB_PATH": "db", **SECRETS}).ask("s", "p", SCHEMA)
+    assert rec.calls[0][2] == {"PATH": "x", "ALPHA": "fica", "FIN_DB_PATH": "db"}
+
+
+def test_e10_filter_also_applies_to_the_real_process_environment(monkeypatch):
+    for k, v in SECRETS.items():
+        monkeypatch.setenv(k, v)
+    env = cc.clean_env()
+    assert not [k for k in env if k.upper().startswith(("ALPHAVANTAGE_", "TELEGRAM_", "PLUGGY_",
+                                                        "FIN_PDF_"))]
+    assert "PATH" in env or "Path" in env
+
+
 def test_structured_output_and_usage():
     r = make(Recorder()).ask("s", "p", SCHEMA)
     assert r.structured == {"reply": "oi", "proposal": None} and r.text == "oi"
